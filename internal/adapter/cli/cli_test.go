@@ -117,6 +117,75 @@ func TestConnectInsecureRequiresTls(t *testing.T) {
 	}
 }
 
+func TestGuiRejectsRemoteWithoutAllow(t *testing.T) {
+	called := false
+	handlers := cli.CliHandlers{
+		Gui: func(opts cli.GuiOptions) error {
+			called = true
+			return nil
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cmd := cli.CreateCli(handlers, ctx, cancel)
+	cmd.SetArgs([]string{"gui", "--listen", "0.0.0.0:5900"})
+	err := cmd.Execute()
+	if err == nil {
+		t.Fatal("expected error for non-loopback bind without --allow-remote")
+	}
+	if called {
+		t.Error("handler should not be called when config is rejected")
+	}
+	gw := domain.ToGhostwireError(err, domain.ErrInternal)
+	if gw.Code != domain.ErrConfig {
+		t.Errorf("expected config error, got %s", gw.Code)
+	}
+}
+
+func TestGuiAllowsLoopback(t *testing.T) {
+	var got cli.GuiOptions
+	handlers := cli.CliHandlers{
+		Gui: func(opts cli.GuiOptions) error {
+			got = opts
+			return nil
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cmd := cli.CreateCli(handlers, ctx, cancel)
+	cmd.SetArgs([]string{"gui", "--listen", "127.0.0.1:5905", "--allow-remote"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.Address != "127.0.0.1:5905" {
+		t.Errorf("expected address to be passed, got %q", got.Address)
+	}
+}
+
+func TestGuiRequiresTokenForRemote(t *testing.T) {
+	setupTokenEnv(t)
+	handlers := cli.CliHandlers{
+		Gui: func(opts cli.GuiOptions) error {
+			return nil
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cmd := cli.CreateCli(handlers, ctx, cancel)
+	cmd.SetArgs([]string{"gui", "--listen", "0.0.0.0:5900", "--allow-remote"})
+	err := cmd.Execute()
+	if err == nil {
+		t.Fatal("expected error for non-loopback bind without token")
+	}
+	gw := domain.ToGhostwireError(err, domain.ErrInternal)
+	if gw.Code != domain.ErrConfig {
+		t.Errorf("expected config error, got %s", gw.Code)
+	}
+}
+
 func TestExitCodeForConfig(t *testing.T) {
 	// Test exitCodeFor directly instead of RunCli (which calls os.Exit)
 	// RunCli calls os.Exit which would kill the test process

@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 
 	"ghostwire/internal/domain"
@@ -14,7 +15,13 @@ type CliHandlers struct {
 	Serve     func(opts port.ServeOptions, ctx context.Context) error
 	Connect   func(opts port.ConnectOptions, ctx context.Context) error
 	FetchInfo func(opts port.ConnectOptions) (port.SessionInfo, error)
-	Gui       func(address string) error
+	Gui       func(opts GuiOptions) error
+}
+
+type GuiOptions struct {
+	Address     string
+	Token       string
+	AllowRemote bool
 }
 
 const handshakeTimeoutMs = 10000
@@ -211,7 +218,8 @@ func CreateCli(handlers CliHandlers, ctx context.Context, cancel context.CancelF
 	tokenGenerateCmd.Flags().BoolVar(&tokenForce, "force", false, "overwrite an existing token file")
 	tokenCmd.AddCommand(tokenGenerateCmd)
 
-	var guiListen string
+	var guiListen, guiToken, guiTokenFile, guiLogLevel string
+	var guiAllowRemote bool
 
 	guiCmd := &cobra.Command{
 		Use:   "gui",
@@ -223,17 +231,41 @@ func CreateCli(handlers CliHandlers, ctx context.Context, cancel context.CancelF
 			if guiListen == "" {
 				return domain.NewError(domain.ErrConfig, "gui: --listen must be host:port")
 			}
-			if _, _, err := splitHostPort(guiListen); err != nil {
+			host, _, err := splitHostPort(guiListen)
+			if err != nil {
 				return domain.NewError(domain.ErrConfig, "gui: --listen must be host:port")
 			}
-			return handlers.Gui(guiListen)
+			loopbackHost := host == "localhost" || isLoopbackIP(host)
+			if !loopbackHost && !guiAllowRemote {
+				return domain.NewError(domain.ErrConfig,
+					"gui: binding a non-loopback address requires --allow-remote (the UI can control input)")
+			}
+			token, source, err := resolveToken(guiToken, guiTokenFile)
+			if err != nil {
+				return err
+			}
+			printTokenSource(cmd, source)
+			if token == "" && !loopbackHost {
+				return domain.NewError(domain.ErrConfig,
+					"gui: a UI token is required when binding a non-loopback address (--token, GHOSTWIRE_TOKEN, or --token-file)")
+			}
+			return handlers.Gui(GuiOptions{Address: guiListen, Token: token, AllowRemote: guiAllowRemote})
 		},
 	}
 	guiCmd.Flags().StringVar(&guiListen, "listen", "127.0.0.1:5900", "web UI listen address (host:port)")
+	guiCmd.Flags().StringVarP(&guiToken, "token", "t", "", "UI access token (env: GHOSTWIRE_TOKEN, fallback: token file)")
+	guiCmd.Flags().StringVar(&guiTokenFile, "token-file", "", "UI access token file (default ghostwire.token)")
+	guiCmd.Flags().BoolVar(&guiAllowRemote, "allow-remote", false, "allow binding a non-loopback address (dangerous)")
+	guiCmd.Flags().StringVar(&guiLogLevel, "log-level", "info", "log verbosity (debug|info|warn|error)")
 
 	root.AddCommand(serveCmd, connectCmd, infoCmd, tokenCmd, guiCmd)
 
 	return root
+}
+
+func isLoopbackIP(host string) bool {
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func splitHostPort(address string) (string, string, error) {

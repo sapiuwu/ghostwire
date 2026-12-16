@@ -9,8 +9,21 @@
 <body>
   <header class="topbar">
     <div class="brand">ghostwire <span class="tag">web</span></div>
-    <div class="status-pill" id="statusPill">idle</div>
+    <div class="topbar-right">
+      <button id="btnLogout" class="ghost">Logout</button>
+      <div class="status-pill" id="statusPill">idle</div>
+    </div>
   </header>
+
+  <div class="overlay hidden" id="loginOverlay">
+    <div class="login-card">
+      <h2>Unlock ghostwire</h2>
+      <p>This UI can control this machine. Enter the UI token.</p>
+      <input id="loginToken" type="password" placeholder="UI token" />
+      <button id="btnLogin" class="primary">Unlock</button>
+      <pre id="loginMsg" class="msg"></pre>
+    </div>
+  </div>
 
   <main class="layout">
     <aside class="sidebar">

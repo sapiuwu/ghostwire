@@ -130,12 +130,43 @@ ghostwire gui [flags]
 | Flag | Default | Deskripsi |
 |---|---|---|
 | `--listen` | `127.0.0.1:5900` | Alamat listen web UI (host:port) |
+| `-t, --token` | _(kosong)_ | Token akses UI (env: `GHOSTWIRE_TOKEN`; fallback: file token) |
+| `--token-file` | `ghostwire.token` | Path file token UI (direktori kerja) |
+| `--allow-remote` | `false` | Izinkan bind alamat non-loopback (berisiko) |
+| `--log-level` | `info` | Log verbosity |
 
 **Alur singkat:**
 
 ```bash
 ghostwire gui --listen 127.0.0.1:5900
 # lalu buka http://127.0.0.1:5900 di browser
+```
+
+#### Autentikasi UI
+
+GUI memegang kendali input dan token, jadi ada lapisan akses:
+
+- **Loopback (`127.0.0.1`/`localhost`)** — tanpa token pun jalan (hanya bisa diakses
+  dari mesin itu sendiri).
+- **Non-loopback** — **wajib** `--allow-remote` **dan** `--token`/`GHOSTWIRE_TOKEN`/
+  `--token-file`. Tanpa keduanya, `gui` menolak start.
+- Saat token di-set, browser menampilkan layar **Unlock**; masukkan token (atau buka
+  URL bertoken yang dicetak saat start: `http://host:port/?token=...`). Server membuat
+  cookie sesi (`HttpOnly`, `SameSite=Strict`, 24 jam). Semua endpoint `/api/*` di
+  belakang autentikasi.
+- **Anti-CSRF / cross-site hijack** — endpoint memvalidasi header `Host` (harus
+  localhost/IP), dan WebSocket menolak `Origin` yang berbeda dari host (403/400).
+- **Token tidak lewat URL/query** — config koneksi (termasuk token remote) dikirim
+  sebagai **pesan WebSocket pertama** (`{"type":"config","config":{...}}`), bukan di
+  query string, agar tidak tercatat di log proxy/history.
+
+```bash
+# aman untuk SATU koneksi lokal saja
+ghostwire gui
+
+# akses LAN dengan token (wajib)
+ghostwire gui --listen 0.0.0.0:5900 --allow-remote --token $(printf '%s' "$MYTOKEN")
+# atau pakai token file: ghostwire gui --listen 0.0.0.0:5900 --allow-remote
 ```
 
 #### Cara mengakses GUI
@@ -153,8 +184,8 @@ ghostwire gui
 **2. Dari perangkat lain di jaringan (LAN):**
 
 ```bash
-# bind ke semua interface supaya bisa diakses dari mesin lain
-ghostwire gui --listen 0.0.0.0:5900
+# bind ke semua interface + token (keduanya wajib untuk non-loopback)
+ghostwire gui --listen 0.0.0.0:5900 --allow-remote --token <ui-token>
 ```
 
 Lalu dari perangkat lain buka `http://<IP-mesin-server>:5900`, mis.
@@ -171,7 +202,7 @@ Lalu dari perangkat lain buka `http://<IP-mesin-server>:5900`, mis.
 **3. Hanya untuk satu interface / IP tertentu:**
 
 ```bash
-ghostwire gui --listen 192.168.1.20:5900
+ghostwire gui --listen 192.168.1.20:5900 --allow-remote --token <ui-token>
 ```
 
 Gunakan `ghostwire gui --listen 0.0.0.0:0` untuk memilih port acak; alamat

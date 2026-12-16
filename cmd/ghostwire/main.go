@@ -65,7 +65,7 @@ func main() {
 			defer session.Close("info")
 			return session.Info(), nil
 		},
-		Gui: func(address string) error {
+		Gui: func(guiOpts cli.GuiOptions) error {
 			clientSvc := service.NewClientService(service.ClientDeps{
 				Transport:  &transport.TCPTransport{},
 				Compressor: compress.NewDeflateCompressor(1),
@@ -95,7 +95,11 @@ func main() {
 				},
 			}
 			server := webui.NewGuiServer(webHandlers)
-			return server.Run(ctx, webui.GuiConfig{Address: address})
+			return server.Run(ctx, webui.GuiConfig{
+				Address:     guiOpts.Address,
+				Token:       guiOpts.Token,
+				AllowRemote: guiOpts.AllowRemote,
+			})
 		},
 	}
 

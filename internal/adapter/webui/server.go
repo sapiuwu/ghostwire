@@ -2,6 +2,9 @@ package webui
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"embed"
 	"encoding/base64"
 	"encoding/json"
@@ -9,6 +12,9 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,8 +40,10 @@ type ServerControl interface {
 }
 
 type GuiConfig struct {
-	Address string
-	OpenURL string
+	Address     string
+	OpenURL     string
+	Token       string
+	AllowRemote bool
 }
 
 type guiServer struct {
@@ -43,6 +51,94 @@ type guiServer struct {
 	sessions *sessionManager
 	server   *serverRunner
 	baseCtx  context.Context
+	auth     *authState
+}
+
+type authState struct {
+	mu       sync.Mutex
+	token    string
+	sessions map[string]time.Time
+}
+
+func (a *authState) matchesToken(candidate string) bool {
+	hashA := sha256.Sum256([]byte(a.token))
+	hashB := sha256.Sum256([]byte(candidate))
+	return subtle.ConstantTimeCompare(hashA[:], hashB[:]) == 1
+}
+
+func (a *authState) validate(r *http.Request) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if tokenFromRequest(r) != "" && a.token != "" && a.matchesToken(tokenFromRequest(r)) {
+		return true
+	}
+	cookie, err := r.Cookie(sessionCookieName)
+	if err != nil {
+		return false
+	}
+	expiry, ok := a.sessions[cookie.Value]
+	if !ok {
+		return false
+	}
+	if time.Now().After(expiry) {
+		delete(a.sessions, cookie.Value)
+		return false
+	}
+	return true
+}
+
+func (a *authState) startSession() (string, time.Time, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", time.Time{}, domain.WrapError(err, domain.ErrInternal, "gui: random source unavailable")
+	}
+	id := base64.RawURLEncoding.EncodeToString(buf)
+	expiry := time.Now().Add(24 * time.Hour)
+	a.mu.Lock()
+	a.sessions[id] = expiry
+	a.mu.Unlock()
+	return id, expiry, nil
+}
+
+func (a *authState) endSession(id string) {
+	a.mu.Lock()
+	delete(a.sessions, id)
+	a.mu.Unlock()
+}
+
+func tokenFromRequest(r *http.Request) string {
+	if h := r.Header.Get("X-Ghostwire-Token"); h != "" {
+		return h
+	}
+	return r.URL.Query().Get("token")
+}
+
+func originMatchesHost(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	host, _, err := net.SplitHostPort(r.Host)
+	if err != nil {
+		host = r.Host
+	}
+	return strings.EqualFold(parsed.Hostname(), host)
+}
+
+func requireHostGuard(w http.ResponseWriter, r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.Host)
+	if err != nil {
+		host = r.Host
+	}
+	if strings.EqualFold(host, "localhost") || net.ParseIP(host) != nil || host == "" {
+		return true
+	}
+	http.Error(w, "invalid host header", http.StatusForbidden)
+	return false
 }
 
 type connectRequest struct {
@@ -76,12 +172,18 @@ func NewGuiServer(handlers GuiHandlers) *guiServer {
 		handlers: handlers,
 		sessions: newSessionManager(),
 		server:   &serverRunner{},
+		auth:     &authState{sessions: make(map[string]time.Time)},
 	}
 }
 
 func (g *guiServer) Run(ctx context.Context, cfg GuiConfig) error {
 	g.baseCtx = ctx
-	listener, err := net.Listen("tcp", cfg.Address)
+	g.auth.token = cfg.Token
+	if err := g.validateConfig(cfg); err != nil {
+		return err
+	}
+
+	listener, err := g.listen(cfg)
 	if err != nil {
 		return domain.WrapError(err, domain.ErrTransport, "gui: failed to listen")
 	}
@@ -102,9 +204,19 @@ func (g *guiServer) Run(ctx context.Context, cfg GuiConfig) error {
 	g.server.Stop()
 
 	addr := listener.Addr().String()
-	fmt.Printf("gui: serving at http://%s\n", addr)
+	url := fmt.Sprintf("http://%s/", addr)
+	if g.auth.token != "" {
+		url += "?token=" + g.auth.token
+	}
+	fmt.Fprintf(os.Stderr, "gui: serving at http://%s\n", addr)
+	if !isLoopbackHost(listener.Addr()) {
+		fmt.Fprintf(os.Stderr, "gui: WARNING: listening on a non-loopback address; the UI can control input and holds tokens\n")
+	}
+	if g.auth.token != "" {
+		fmt.Fprintf(os.Stderr, "gui: UI token set; open %s\n", url)
+	}
 	if cfg.OpenURL != "" {
-		fmt.Printf("gui: open %s in your browser\n", cfg.OpenURL)
+		fmt.Fprintf(os.Stderr, "gui: open %s in your browser\n", cfg.OpenURL)
 	}
 
 	if err := httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
@@ -115,18 +227,68 @@ func (g *guiServer) Run(ctx context.Context, cfg GuiConfig) error {
 	return nil
 }
 
+func (g *guiServer) validateConfig(cfg GuiConfig) error {
+	host, _, err := net.SplitHostPort(cfg.Address)
+	if err != nil {
+		return domain.NewError(domain.ErrConfig, "gui: invalid listen address")
+	}
+	if !isLoopbackHostString(host) && !cfg.AllowRemote {
+		return domain.NewError(domain.ErrConfig,
+			"gui: refusing to bind a non-loopback address without --allow-remote")
+	}
+	return nil
+}
+
+func (g *guiServer) listen(cfg GuiConfig) (net.Listener, error) {
+	return net.Listen("tcp", cfg.Address)
+}
+
+func isLoopbackHost(addr net.Addr) bool {
+	if tcp, ok := addr.(*net.TCPAddr); ok {
+		return tcp.IP.IsLoopback()
+	}
+	return false
+}
+
+func isLoopbackHostString(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func (g *guiServer) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/", g.handleIndex)
 	mux.HandleFunc("/app.js", g.handleAppJS)
 	mux.HandleFunc("/app.css", g.handleAppCSS)
-	mux.HandleFunc("/api/connect/info", g.handleInfo)
-	mux.HandleFunc("/api/connect/stream", g.handleStream)
-	mux.HandleFunc("/api/server/start", g.handleServerStart)
-	mux.HandleFunc("/api/server/stop", g.handleServerStop)
-	mux.HandleFunc("/api/server/status", g.handleServerStatus)
-	mux.HandleFunc("/api/token/generate", g.handleTokenGenerate)
-	mux.HandleFunc("/api/token/load", g.handleTokenLoad)
-	mux.HandleFunc("/api/token/save", g.handleTokenSave)
+	mux.HandleFunc("/api/login", g.handleLogin)
+	mux.HandleFunc("/api/logout", g.handleLogout)
+
+	mux.HandleFunc("/api/connect/info", g.requireAuth(g.handleInfo))
+	mux.HandleFunc("/api/connect/stream", g.requireAuth(g.handleStream))
+	mux.HandleFunc("/api/server/start", g.requireAuth(g.handleServerStart))
+	mux.HandleFunc("/api/server/stop", g.requireAuth(g.handleServerStop))
+	mux.HandleFunc("/api/server/status", g.requireAuth(g.handleServerStatus))
+	mux.HandleFunc("/api/token/generate", g.requireAuth(g.handleTokenGenerate))
+	mux.HandleFunc("/api/token/load", g.requireAuth(g.handleTokenLoad))
+	mux.HandleFunc("/api/token/save", g.requireAuth(g.handleTokenSave))
+}
+
+func (g *guiServer) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !requireHostGuard(w, r) {
+			return
+		}
+		if g.auth.token != "" && !g.auth.validate(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{
+				"error": "unauthorized",
+				"code":  string(domain.ErrAuth),
+			})
+			return
+		}
+		next(w, r)
+	}
 }
 
 func (g *guiServer) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -153,6 +315,68 @@ func (g *guiServer) serveStatic(w http.ResponseWriter, name, contentType string)
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.Write(data)
+}
+
+const sessionCookieName = "ghostwire_ui"
+
+type loginRequest struct {
+	Token string `json:"token"`
+}
+
+func (g *guiServer) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !requireHostGuard(w, r) {
+		return
+	}
+	if !originMatchesHost(r) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "origin not allowed"})
+		return
+	}
+	if g.auth.token == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "required": false})
+		return
+	}
+	var req loginRequest
+	if err := decodeBody(r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	if !g.auth.matchesToken(req.Token) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid token"})
+		return
+	}
+	id, expiry, err := g.auth.startSession()
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    id,
+		Path:     "/",
+		Expires:  expiry,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "required": true})
+}
+
+func (g *guiServer) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if cookie, err := r.Cookie(sessionCookieName); err == nil {
+		g.auth.endSession(cookie.Value)
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func decodeBody(r *http.Request, target any) error {
@@ -299,29 +523,42 @@ func (g *guiServer) handleInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *guiServer) handleStream(w http.ResponseWriter, r *http.Request) {
-	var req connectRequest
-	if raw := r.URL.Query().Get("cfg"); raw != "" {
-		data, err := base64.RawURLEncoding.DecodeString(raw)
-		if err != nil {
-			http.Error(w, "invalid config", http.StatusBadRequest)
-			return
-		}
-		if err := json.Unmarshal(data, &req); err != nil {
-			http.Error(w, "invalid config", http.StatusBadRequest)
-			return
-		}
-	}
-	opts, err := resolveConnectOptions(req)
+	ws, err := upgradeWebSocket(w, r)
 	if err != nil {
-		w.WriteHeader(httpStatusFor(domain.ToGhostwireError(err, domain.ErrInternal).Code))
-		writeJSON(w, httpStatusFor(domain.ToGhostwireError(err, domain.ErrInternal).Code), map[string]any{
-			"error": domain.ToGhostwireError(err, domain.ErrInternal).Message,
-		})
+		http.Error(w, "websocket upgrade failed: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 
-	ws, err := upgradeWebSocket(w, r)
+	if req, ok := legacyQueryConfig(r); ok {
+		ws.WriteText(configEnvelope(req))
+		ws.Close()
+		return
+	}
+
+	opcode, payload, err := ws.ReadMessage()
 	if err != nil {
+		ws.Close()
+		return
+	}
+	if opcode != opText {
+		ws.WriteText(errorEnvelope(domain.NewError(domain.ErrProtocol, "expected config message")))
+		ws.Close()
+		return
+	}
+	var envelope struct {
+		Type string         `json:"type"`
+		Config connectRequest `json:"config"`
+	}
+	if err := json.Unmarshal(payload, &envelope); err != nil || envelope.Type != "config" {
+		ws.WriteText(errorEnvelope(domain.NewError(domain.ErrProtocol, "expected config message")))
+		ws.Close()
+		return
+	}
+
+	opts, err := resolveConnectOptions(envelope.Config)
+	if err != nil {
+		ws.WriteText(errorEnvelope(err))
+		ws.Close()
 		return
 	}
 
@@ -470,6 +707,30 @@ func (g *guiServer) handleTokenSave(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": path})
 }
 
+func legacyQueryConfig(r *http.Request) (connectRequest, bool) {
+	raw := r.URL.Query().Get("cfg")
+	if raw == "" {
+		return connectRequest{}, false
+	}
+	var req connectRequest
+	data, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return connectRequest{}, false
+	}
+	if err := json.Unmarshal(data, &req); err != nil {
+		return connectRequest{}, false
+	}
+	return req, true
+}
+
+func configEnvelope(req connectRequest) []byte {
+	return mustJSON(map[string]any{
+		"type":    "error",
+		"code":    string(domain.ErrConfig),
+		"message": "config must be sent as the first websocket message, not in the URL",
+	})
+}
+
 func errorEnvelope(err error) []byte {
 	gw := domain.ToGhostwireError(err, domain.ErrInternal)
 	return mustJSON(map[string]any{
@@ -494,8 +755,11 @@ func mustJSON(v any) []byte {
 type streamHandle struct {
 	session port.SessionPort
 	ws      *wsConn
+
 	mu      sync.Mutex
-	closed  bool
+	screenW int
+	screenH int
+	rgba    []byte
 }
 
 func (h *streamHandle) forward(ev port.SessionEvent) error {
@@ -503,6 +767,7 @@ func (h *streamHandle) forward(ev port.SessionEvent) error {
 		return h.sendFrame(*ev.Frame)
 	}
 	if ev.Screen != nil {
+		h.setScreen(ev.Screen.Width, ev.Screen.Height)
 		return h.ws.WriteText(mustJSON(map[string]any{
 			"type":   "screen",
 			"width":  ev.Screen.Width,
@@ -512,37 +777,66 @@ func (h *streamHandle) forward(ev port.SessionEvent) error {
 	return nil
 }
 
+func (h *streamHandle) setScreen(width, height int) {
+	h.mu.Lock()
+	h.screenW = width
+	h.screenH = height
+	h.mu.Unlock()
+}
+
+func (h *streamHandle) screenSize() (int, int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.screenW, h.screenH
+}
+
 func (h *streamHandle) sendFrame(frame screen.ScreenFrame) error {
+	stats := h.session.Stats()
 	header := mustJSON(map[string]any{
 		"type":    "frame",
 		"width":   frame.Width,
 		"height":  frame.Height,
 		"format":  "rgba8",
 		"length":  len(frame.Data) / 4,
-		"dropped": h.session.Stats().FramesDropped,
-		"rttMs":   h.session.Stats().RttMs,
-		"fps":     h.session.Stats().Fps,
+		"dropped": stats.FramesDropped,
+		"rttMs":   stats.RttMs,
+		"fps":     stats.Fps,
 	})
 	if err := h.ws.WriteText(header); err != nil {
 		return err
 	}
-	return h.ws.WriteBinary(bgraToRGBA(frame.Data))
+	h.mu.Lock()
+	if cap(h.rgba) < len(frame.Data) {
+		h.rgba = make([]byte, len(frame.Data))
+	}
+	buf := h.rgba[:len(frame.Data)]
+	bgraToRGBAInto(buf, frame.Data)
+	h.mu.Unlock()
+	return h.ws.WriteBinary(buf)
+}
+
+func bgraToRGBAInto(dst, src []byte) {
+	n := len(src)
+	if len(dst) < n {
+		n = len(dst)
+	}
+	for i := 0; i+3 < n; i += 4 {
+		dst[i] = src[i+2]
+		dst[i+1] = src[i+1]
+		dst[i+2] = src[i]
+		dst[i+3] = 0xff
+	}
 }
 
 func bgraToRGBA(data []byte) []byte {
 	out := make([]byte, len(data))
-	for i := 0; i+3 < len(data); i += 4 {
-		out[i] = data[i+2]
-		out[i+1] = data[i+1]
-		out[i+2] = data[i]
-		out[i+3] = 0xff
-	}
+	bgraToRGBAInto(out, data)
 	return out
 }
 
 func (h *streamHandle) readInputs() {
 	info := h.session.Info()
-	screenW, screenH := info.Screen.Width, info.Screen.Height
+	h.setScreen(info.Screen.Width, info.Screen.Height)
 	for {
 		opcode, payload, err := h.ws.ReadMessage()
 		if err != nil {
@@ -556,9 +850,10 @@ func (h *streamHandle) readInputs() {
 			continue
 		}
 		if msg.Type == "screen" && msg.Width > 0 && msg.Height > 0 {
-			screenW, screenH = msg.Width, msg.Height
+			h.setScreen(msg.Width, msg.Height)
 			continue
 		}
+		screenW, screenH := h.screenSize()
 		for _, ev := range msg.toEvents(screenW, screenH) {
 			h.session.SendInput(ev)
 		}

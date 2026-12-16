@@ -25,14 +25,6 @@ function setMsg(id, text, isError) {
   el.className = "msg" + (isError ? " error" : "");
 }
 
-function encodeCfg(obj) {
-  const json = JSON.stringify(obj);
-  const bytes = new TextEncoder().encode(json);
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
 function connectConfig() {
   return {
     address: $("address").value.trim(),
@@ -75,7 +67,7 @@ function connect() {
   setStatus("connecting", "");
 
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const url = `${proto}//${location.host}/api/connect/stream?cfg=${encodeCfg(cfg)}`;
+  const url = `${proto}//${location.host}/api/connect/stream`;
   const ws = new WebSocket(url);
   ws.binaryType = "arraybuffer";
   state.ws = ws;
@@ -83,10 +75,11 @@ function connect() {
   let pendingFrame = null;
 
   ws.onopen = () => {
+    ws.send(JSON.stringify({ type: "config", config: cfg }));
     state.connected = true;
     refreshButtons();
-    setMsg("connectMsg", "session established", false);
-    setStatus("connected", "connected");
+    setMsg("connectMsg", "connecting...", false);
+    setStatus("connecting", "");
     placeholder.textContent = "Waiting for first frame...";
   };
 
@@ -255,13 +248,58 @@ async function api(path, body) {
   const res = await fetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
     body: JSON.stringify(body || {}),
   });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    showLogin("Session expired or token required");
+    throw new Error("unauthorized");
+  }
   if (!res.ok) {
     throw new Error(data.error || data.message || `HTTP ${res.status}`);
   }
   return data;
+}
+
+function showLogin(reason) {
+  $("loginOverlay").classList.remove("hidden");
+  $("loginMsg").textContent = reason || "";
+  $("loginToken").focus();
+}
+
+function hideLogin() {
+  $("loginOverlay").classList.add("hidden");
+}
+
+async function login() {
+  const token = $("loginToken").value;
+  try {
+    const data = await api("/api/login", { token });
+    $("loginToken").value = "";
+    hideLogin();
+    if (data.required) {
+      setMsg("connectMsg", "unlocked", false);
+    }
+    refreshServerStatus();
+  } catch (e) {
+    $("loginMsg").textContent = e.message === "unauthorized" ? "invalid token" : e.message;
+  }
+}
+
+$("btnLogin").addEventListener("click", login);
+$("loginToken").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") login();
+});
+$("btnLogout").addEventListener("click", async () => {
+  try { await api("/api/logout"); } catch (e) {}
+  showLogin("logged out");
+});
+
+const urlToken = new URLSearchParams(location.search).get("token");
+if (urlToken) {
+  $("loginToken").value = urlToken;
+  history.replaceState({}, "", location.pathname);
 }
 
 $("btnConnect").addEventListener("click", connect);
@@ -372,9 +410,7 @@ async function pollServer() {
   } catch (e) {}
 }
 
-$("btnServeStop").disabled = true;
-$("btnDisconnect").disabled = true;
-(async () => {
+async function refreshServerStatus() {
   try {
     const s = await api("/api/server/status");
     if (s.running) {
@@ -383,4 +419,8 @@ $("btnDisconnect").disabled = true;
       pollServer();
     }
   } catch (e) {}
-})();
+}
+
+$("btnServeStop").disabled = true;
+$("btnDisconnect").disabled = true;
+refreshServerStatus();

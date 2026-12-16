@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 )
@@ -41,9 +42,15 @@ func upgradeWebSocket(w http.ResponseWriter, r *http.Request) (*wsConn, error) {
 	if !headerContainsToken(r.Header.Get("Connection"), "upgrade") {
 		return nil, fmt.Errorf("missing connection upgrade header")
 	}
+	if r.Header.Get("Sec-WebSocket-Version") != "13" {
+		return nil, fmt.Errorf("unsupported websocket version")
+	}
 	key := r.Header.Get("Sec-WebSocket-Key")
 	if key == "" {
 		return nil, fmt.Errorf("missing Sec-WebSocket-Key")
+	}
+	if !originAllowed(r) {
+		return nil, fmt.Errorf("origin not allowed")
 	}
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
@@ -68,6 +75,22 @@ func upgradeWebSocket(w http.ResponseWriter, r *http.Request) (*wsConn, error) {
 		return nil, err
 	}
 	return &wsConn{socket: socket, reader: rw.Reader}, nil
+}
+
+func originAllowed(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	host, _, err := net.SplitHostPort(r.Host)
+	if err != nil {
+		host = r.Host
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(parsed.Hostname(), host)
 }
 
 func headerContainsToken(value, token string) bool {
