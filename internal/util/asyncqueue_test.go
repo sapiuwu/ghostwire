@@ -3,6 +3,7 @@ package util_test
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"ghostwire/internal/util"
 )
@@ -105,4 +106,51 @@ func TestAsyncQueueEndIdempotent(t *testing.T) {
 	q := util.NewAsyncQueue[int]()
 	q.End(nil)
 	q.End(nil) // should not panic
+}
+
+func TestAsyncQueueNextWaitsForPush(t *testing.T) {
+	q := util.NewAsyncQueue[int]()
+	result := make(chan int, 1)
+	go func() {
+		if got, ok := q.Next(); ok {
+			result <- got
+		} else {
+			result <- -1
+		}
+	}()
+
+	select {
+	case <-result:
+		t.Fatal("Next should block until an item is pushed")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	q.Push(7)
+	select {
+	case got := <-result:
+		if got != 7 {
+			t.Errorf("expected 7, got %d", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Next did not deliver pushed item")
+	}
+}
+
+func TestAsyncQueueNextUnblocksOnEnd(t *testing.T) {
+	q := util.NewAsyncQueue[int]()
+	result := make(chan bool, 1)
+	go func() {
+		_, ok := q.Next()
+		result <- ok
+	}()
+	time.Sleep(50 * time.Millisecond)
+	q.End(nil)
+	select {
+	case ok := <-result:
+		if ok {
+			t.Error("Next should return false after End")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Next did not unblock on End")
+	}
 }

@@ -69,6 +69,10 @@ func LoadTokenFile(path string) (string, error) {
 	return strings.TrimSpace(string(data)), nil
 }
 
+func ResolveTokenForGui(explicit, tokenFile string) (string, string, error) {
+	return resolveToken(explicit, tokenFile)
+}
+
 func resolveToken(explicit, tokenFile string) (string, string, error) {
 	if explicit != "" {
 		return explicit, "", nil

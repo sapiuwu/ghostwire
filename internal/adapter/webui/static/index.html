@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Ghostwire</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">ghostwire <span class="tag">web</span></div>
+    <div class="status-pill" id="statusPill">idle</div>
+  </header>
+
+  <main class="layout">
+    <aside class="sidebar">
+      <section class="panel">
+        <h2>Connect</h2>
+        <label>Address <input id="address" placeholder="127.0.0.1:5901" value="127.0.0.1:5901" /></label>
+        <label>Token <input id="token" type="password" placeholder="token or leave empty to use token file" /></label>
+        <label>Token file <input id="tokenFile" placeholder="ghostwire.token" /></label>
+        <label>Client name <input id="clientName" placeholder="ghostwire-web" /></label>
+        <label class="inline"><input id="tls" type="checkbox" /> Use TLS</label>
+        <label class="inline"><input id="insecure" type="checkbox" /> Skip TLS verification</label>
+        <div class="row">
+          <button id="btnConnect" class="primary">Connect</button>
+          <button id="btnInfo">Info</button>
+          <button id="btnDisconnect" disabled>Disconnect</button>
+        </div>
+        <pre id="connectMsg" class="msg"></pre>
+      </section>
+
+      <section class="panel">
+        <h2>Token</h2>
+        <label>Path <input id="tokenPath" placeholder="ghostwire.token" /></label>
+        <div class="row">
+          <button id="btnTokenGen">Generate</button>
+          <button id="btnTokenLoad">Load</button>
+          <button id="btnTokenSave">Save</button>
+        </div>
+        <div class="row">
+          <input id="tokenValue" class="grow" placeholder="generated token appears here" readonly />
+          <button id="btnTokenCopy">Copy</button>
+        </div>
+        <label class="inline"><input id="tokenUseConnect" type="checkbox" /> Use for connect</label>
+        <pre id="tokenMsg" class="msg"></pre>
+      </section>
+
+      <section class="panel">
+        <h2>Share this screen</h2>
+        <label>Address <input id="serveAddress" value="0.0.0.0:5901" /></label>
+        <div class="grid2">
+          <label>FPS <input id="serveFps" type="number" min="1" max="60" value="10" /></label>
+          <label>Max width <input id="serveMaxWidth" type="number" min="0" value="1600" /></label>
+        </div>
+        <label>Compression
+          <select id="serveCompress">
+            <option value="deflate">deflate</option>
+            <option value="none">none</option>
+          </select>
+        </label>
+        <div class="row">
+          <button id="btnServeStart" class="primary">Start</button>
+          <button id="btnServeStop" disabled>Stop</button>
+        </div>
+        <pre id="serveStats" class="msg"></pre>
+      </section>
+    </aside>
+
+    <section class="stage">
+      <div class="stage-toolbar">
+        <span id="stageTitle">no session</span>
+        <span id="stageStats"></span>
+      </div>
+      <div class="viewport" id="viewport">
+        <canvas id="screen"></canvas>
+        <div class="placeholder" id="placeholder">Not connected</div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

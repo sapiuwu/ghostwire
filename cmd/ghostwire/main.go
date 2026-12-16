@@ -12,6 +12,7 @@ import (
 	"ghostwire/internal/adapter/logging"
 	"ghostwire/internal/adapter/terminal"
 	"ghostwire/internal/adapter/transport"
+	"ghostwire/internal/adapter/webui"
 	"ghostwire/internal/port"
 	"ghostwire/internal/service"
 )
@@ -63,6 +64,38 @@ func main() {
 			}
 			defer session.Close("info")
 			return session.Info(), nil
+		},
+		Gui: func(address string) error {
+			clientSvc := service.NewClientService(service.ClientDeps{
+				Transport:  &transport.TCPTransport{},
+				Compressor: compress.NewDeflateCompressor(1),
+				Logger:     logging.NewConsoleLogger("warn"),
+			})
+			webHandlers := webui.GuiHandlers{
+				Connect: func(runCtx context.Context, opts port.ConnectOptions) (port.SessionPort, error) {
+					return clientSvc.Connect(runCtx, opts)
+				},
+				FetchInfo: func(opts port.ConnectOptions) (port.SessionInfo, error) {
+					session, err := clientSvc.Connect(ctx, opts)
+					if err != nil {
+						return port.SessionInfo{}, err
+					}
+					defer session.Close("info")
+					return session.Info(), nil
+				},
+				StartServe: func(opts port.ServeOptions) (webui.ServerControl, error) {
+					svc := service.NewServerService(service.ServerDeps{
+						Transport:  &transport.TCPTransport{},
+						Capturer:   capture.NewGdiCapturer(),
+						Injector:   inject.NewSendInputInjector(),
+						Compressor: compressorFor(opts.Compress),
+						Logger:     logging.NewConsoleLogger("warn"),
+					})
+					return webui.StartManagedServer(svc, opts)
+				},
+			}
+			server := webui.NewGuiServer(webHandlers)
+			return server.Run(ctx, webui.GuiConfig{Address: address})
 		},
 	}
 

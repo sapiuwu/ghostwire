@@ -190,6 +190,38 @@ go build -o ghostwire.exe ./cmd/ghostwire
 ./ghostwire.exe info 127.0.0.1:59010 --token wrong                                          # → "error: unauthorized", exit 3
 ```
 
+## 9b. Changelog: GUI (web UI)
+
+Ditambahkan adapter baru `internal/adapter/webui` dan subcommand `ghostwire gui`:
+
+- `webui/server.go` — server HTTP lokal + endpoint `/api/connect/info`,
+  `/api/connect/stream` (WebSocket), `/api/server/{start,stop,status}`,
+  `/api/token/{generate,load,save}`. Frame dikirim sebagai teks JSON metadata +
+  satu frame biner RGBA8; input browser diubah ke `input.InputEvent`.
+- `webui/ws.go` — implementasi WebSocket minimal pakai stdlib (tanpa dependency
+  tambahan, jadi tetap `CGO_ENABLED=0`).
+- `webui/servecontrol.go` — `StartManagedServer` membungkus `ServerService`
+  dengan context sendiri untuk start/stop dari UI.
+- `webui/static/*` — halaman UI (connect form, canvas viewer, status, panel
+  token, share screen).
+- `cli.go` — `CliHandlers.Gui` + command `gui --listen`; `token.go` —
+  `ResolveTokenForGui`.
+- `main.go` — wiring handler GUI ke `webui.NewGuiServer`.
+
+Perbaikan bug yang muncul saat integrasi (WAJIB dipertahankan):
+
+- **`util.AsyncQueue.Next`** dulu hanya memeriksa `len(q.ch)` lalu menunggu
+  `<-q.done`; kalau queue sedang kosong ia memblokir sampai End dan tidak pernah
+  mengantar item yang di-push sesudahnya (ini membuat `ClientService.Events()`
+  tidak pernah menyalurkan frame saat timing-nya pas). Sekarang `Next` menunggu
+  push berikutnya via `select` pada `q.ch`/`q.done` (ada test regresi).
+- **`Inject` (SendInput)** dulu `panic` bila `SendInput` gagal (mis. sesi
+  non-interaktif), yang ikut menjatuhkan GUI/server. Sekarang best-effort
+  (diabaikan), supaya satu input gagal tidak mematikan daemon.
+- WebSocket: setelah `Hijack`, `r.Context()` ikut dibatalkan; sesi memakai
+  `baseCtx` proses. Handler juga memantau `wsDone` agar sesi ditutup saat
+  browser/WS terputus (mencegah sesi nyangkut → `busy`).
+
 ## 10. Catatan pitfalls
 
 - Jangan pakai `fmt.Fprint(os.Stdout, ...)` selain dari renderer/logger di viewer (log = stderr).

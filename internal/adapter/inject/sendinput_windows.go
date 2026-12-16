@@ -3,11 +3,9 @@
 package inject
 
 import (
-	"fmt"
 	"syscall"
 	"unsafe"
 
-	"ghostwire/internal/domain"
 	"ghostwire/internal/domain/input"
 	"ghostwire/internal/port"
 )
@@ -121,11 +119,7 @@ func (inj *SendInputInjector) Inject(ev input.InputEvent) {
 	if len(inputs) == 0 {
 		return
 	}
-	sent := doSendInput(inputs)
-	if sent != uint32(len(inputs)) {
-		panic(domain.NewError(domain.ErrInternal,
-			fmt.Sprintf("SendInput delivered %d of %d events", sent, len(inputs))))
-	}
+	doSendInput(inputs)
 }
 
 func (inj *SendInputInjector) ReleaseAll() {

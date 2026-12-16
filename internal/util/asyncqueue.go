@@ -58,11 +58,21 @@ func (q *AsyncQueue[T]) End(err error) {
 }
 
 func (q *AsyncQueue[T]) Next() (T, bool) {
-	if len(q.ch) > 0 {
-		item := <-q.ch
+	select {
+	case item := <-q.ch:
 		return item, true
+	default:
 	}
-	<-q.done
-	var zero T
-	return zero, false
+	select {
+	case item := <-q.ch:
+		return item, true
+	case <-q.done:
+		select {
+		case item := <-q.ch:
+			return item, true
+		default:
+		}
+		var zero T
+		return zero, false
+	}
 }

@@ -117,6 +117,104 @@ fps:     10
 server:  0.1.0
 ```
 
+### `ghostwire gui`
+
+Membuka **UI berbasis browser** (tanpa cgo / tanpa dependency GUI native) untuk
+melihat & mengontrol layar remote, me-share layar ini, dan mengelola token —
+semuanya lewat satu halaman web yang disajikan lokal.
+
+```bash
+ghostwire gui [flags]
+```
+
+| Flag | Default | Deskripsi |
+|---|---|---|
+| `--listen` | `127.0.0.1:5900` | Alamat listen web UI (host:port) |
+
+**Alur singkat:**
+
+```bash
+ghostwire gui --listen 127.0.0.1:5900
+# lalu buka http://127.0.0.1:5900 di browser
+```
+
+#### Cara mengakses GUI
+
+Default `--listen 127.0.0.1:5900` hanya bisa diakses **dari mesin itu sendiri**
+(loopback). Pilih skenario sesuai kebutuhan:
+
+**1. Dari mesin yang sama (lokal, aman):**
+
+```bash
+ghostwire gui
+# buka http://127.0.0.1:5900
+```
+
+**2. Dari perangkat lain di jaringan (LAN):**
+
+```bash
+# bind ke semua interface supaya bisa diakses dari mesin lain
+ghostwire gui --listen 0.0.0.0:5900
+```
+
+Lalu dari perangkat lain buka `http://<IP-mesin-server>:5900`, mis.
+`http://192.168.1.20:5900`. Cari IP dengan `ipconfig` (Windows) atau `ip addr`.
+
+- Windows akan menampilkan dialog **Firewall** saat pertama listen; izinkan
+  akses untuk jaringan **Private** saja. Atau buka port secara manual:
+
+  ```powershell
+  New-NetFirewallRule -DisplayName "ghostwire gui" -Direction Inbound `
+    -Protocol TCP -LocalPort 5900 -Action Allow -Profile Private
+  ```
+
+**3. Hanya untuk satu interface / IP tertentu:**
+
+```bash
+ghostwire gui --listen 192.168.1.20:5900
+```
+
+Gunakan `ghostwire gui --listen 0.0.0.0:0` untuk memilih port acak; alamat
+aktual dicetak ke stderr saat start (`gui: serving at http://...`).
+
+**4. Remote / internet — WAJIB lewat TLS.** UI ini tidak punya TLS bawaan, jadi
+jangan ekspos HTTP polos ke internet. Tempatkan di belakang reverse proxy
+(Nginx/Caddy) yang menangani TLS, atau gunakan tunnel/SSH port-forward:
+
+```bash
+# tunnel aman tanpa membuka port ke publik
+ssh -L 5900:127.0.0.1:5900 user@server
+# lalu buka http://127.0.0.1:5900 di mesin lokal
+```
+
+> **Keamanan:** halaman GUI dapat mengontrol input mesin remote dan memegang
+> token. Siapa pun yang bisa membuka UI ini pada dasarnya bisa mengendalikan
+> server. Untuk akses non-lokal, selalu gunakan TLS + autentikasi (reverse proxy
+> basic-auth / SSH tunnel) dan batasi `--listen` ke IP/jaringan tepercaya.
+
+Di halaman web Anda bisa:
+
+- **Connect** — isi `address`, `token` (atau kosongkan untuk memakai token file),
+  opsi TLS/insecure, lalu tekan **Connect**; layar remote dirender di `<canvas>`
+  dan input keyboard/mouse diteruskan ke mesin remote.
+- **Info** — query `screen`/`fps`/`server version` tanpa membuka viewer.
+- **Token** — `Generate` / `Load` / `Save` / `Copy` token (memakai helper token
+  yang sama dengan CLI).
+- **Share this screen** — mulai/stop server GDI dari UI (fps, max-width,
+  compression) plus statistik real-time.
+
+**Cara kerja (singkat):** UI adalah adapter baru `internal/adapter/webui`. Perintah
+`gui` menjalankan server HTTP lokal; endpoint `/api/connect/stream` melakukan
+WebSocket handshake lalu memakai `ClientService` yang sama dengan CLI. Frame
+dikirim sebagai pesan JSON kecil (metadata) diikuti satu frame biner RGBA8;
+input dari browser dikirim sebagai pesan JSON dan diubah menjadi `InputEvent`
+yang sama dengan terminal viewer. Mode share layar memakai `ServerService` +
+GDI capturer yang sama.
+
+> Catatan: `gui` tidak memerlukan cgo, sehingga bisa di-build dengan
+> `CGO_ENABLED=0` di semua platform (capture/inject tetap hanya berfungsi penuh
+> di Windows).
+
 ### `ghostwire token generate`
 
 Membuat token auth baru (32 byte acak dari `crypto/rand`, encoding base64url) dan
@@ -185,8 +283,13 @@ internal/
     client.go                          # ClientService (connect, inbox pump, session)
   util/asyncqueue.go                   # AsyncQueue (generic, channel-based)
   adapter/
-    cli/cli.go                         # Cobra CLI (serve/connect/info/token)
+    cli/cli.go                         # Cobra CLI (serve/connect/info/token/gui)
     cli/token.go                       # generate/baca file token (sumber auth)
+    webui/
+      server.go                        # web UI: HTTP + WebSocket bridge (frame/input)
+      ws.go                            # minimal WebSocket server (stdlib)
+      servecontrol.go                  # start/stop ServerService dari web UI
+      static/index.html                # halaman UI (form, viewer, token, share)
     terminal/
       input_parser.go                  # Terminal input parser (CSI, SS3, SGR mouse, etc.)
       ansi_renderer.go                 # Diff-based ANSI renderer

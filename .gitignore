@@ -9,6 +9,9 @@ ghostwire.exe
 # Test binary
 *.test
 
+# Logs
+*.log
+
 # Output of go coverage
 *.out
 

@@ -14,6 +14,7 @@ type CliHandlers struct {
 	Serve     func(opts port.ServeOptions, ctx context.Context) error
 	Connect   func(opts port.ConnectOptions, ctx context.Context) error
 	FetchInfo func(opts port.ConnectOptions) (port.SessionInfo, error)
+	Gui       func(address string) error
 }
 
 const handshakeTimeoutMs = 10000
@@ -210,9 +211,43 @@ func CreateCli(handlers CliHandlers, ctx context.Context, cancel context.CancelF
 	tokenGenerateCmd.Flags().BoolVar(&tokenForce, "force", false, "overwrite an existing token file")
 	tokenCmd.AddCommand(tokenGenerateCmd)
 
-	root.AddCommand(serveCmd, connectCmd, infoCmd, tokenCmd)
+	var guiListen string
+
+	guiCmd := &cobra.Command{
+		Use:   "gui",
+		Short: "open a browser-based remote desktop UI",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if handlers.Gui == nil {
+				return domain.NewError(domain.ErrUnsupported, "gui: not available in this build")
+			}
+			if guiListen == "" {
+				return domain.NewError(domain.ErrConfig, "gui: --listen must be host:port")
+			}
+			if _, _, err := splitHostPort(guiListen); err != nil {
+				return domain.NewError(domain.ErrConfig, "gui: --listen must be host:port")
+			}
+			return handlers.Gui(guiListen)
+		},
+	}
+	guiCmd.Flags().StringVar(&guiListen, "listen", "127.0.0.1:5900", "web UI listen address (host:port)")
+
+	root.AddCommand(serveCmd, connectCmd, infoCmd, tokenCmd, guiCmd)
 
 	return root
+}
+
+func splitHostPort(address string) (string, string, error) {
+	idx := -1
+	for i := len(address) - 1; i >= 0; i-- {
+		if address[i] == ':' {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 || idx == len(address)-1 {
+		return "", "", domain.NewError(domain.ErrConfig, "invalid address")
+	}
+	return address[:idx], address[idx+1:], nil
 }
 
 func RunCli(ctx context.Context, cancel context.CancelFunc, handlers CliHandlers) int {
