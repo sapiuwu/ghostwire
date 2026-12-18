@@ -7,7 +7,12 @@ type ServeOptions struct {
 	Token              string
 	Fps                int
 	MaxWidth           int
+	Monitor            int
 	Compress           string
+	AllowMultiple      bool
+	ReceiveDir         string
+	RecordPath         string
+	Clipboard          bool
 	HandshakeTimeoutMs int
 	PingIntervalMs     int
 	PingTimeoutMs      int
@@ -18,6 +23,7 @@ type ConnectOptions struct {
 	Address            string
 	Token              string
 	ClientName         string
+	Clipboard          bool
 	HandshakeTimeoutMs int
 	PingIntervalMs     int
 	PingTimeoutMs      int

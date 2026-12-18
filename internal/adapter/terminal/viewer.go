@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"ghostwire/internal/domain"
@@ -44,6 +45,19 @@ func (v *TerminalViewer) Run(ctx context.Context, opts port.ConnectOptions) erro
 	screenSize := info.Screen
 	quitRequested := false
 	var lastStatusAt int64
+	var curSession port.SessionPort = session
+	var sessionMu sync.Mutex
+
+	setSession := func(s port.SessionPort) {
+		sessionMu.Lock()
+		curSession = s
+		sessionMu.Unlock()
+	}
+	getSession := func() port.SessionPort {
+		sessionMu.Lock()
+		defer sessionMu.Unlock()
+		return curSession
+	}
 
 	oldState, err := term.MakeRaw(int(os.Stdin.Fd()))
 	if err != nil {
@@ -77,11 +91,11 @@ func (v *TerminalViewer) Run(ctx context.Context, opts port.ConnectOptions) erro
 			if ke, ok := event.(input.KeyEvent); ok {
 				if ke.Key == input.KeyQ && ke.Modifiers&input.ModCtrl != 0 && ke.Down {
 					quitRequested = true
-					go session.Close("viewer quit")
+					go getSession().Close("viewer quit")
 					continue
 				}
 			}
-			session.SendInput(event)
+			getSession().SendInput(event)
 		}
 	}
 
@@ -145,21 +159,45 @@ func (v *TerminalViewer) Run(ctx context.Context, opts port.ConnectOptions) erro
 		}
 	}()
 
-	// Main event loop
-	for event := range session.Events() {
-		if event.Frame != nil {
-			renderer.Render(*event.Frame)
-			now := time.Now().UnixMilli()
-			if now-lastStatusAt >= statusIntervalMs {
-				lastStatusAt = now
-				renderer.Status(statusLine(session))
+	reconnectDelay := time.Second
+	for {
+		for event := range getSession().Events() {
+			if event.Frame != nil {
+				renderer.Render(*event.Frame)
+				now := time.Now().UnixMilli()
+				if now-lastStatusAt >= statusIntervalMs {
+					lastStatusAt = now
+					renderer.Status(statusLine(getSession()))
+				}
+			} else if event.Screen != nil {
+				screenSize = *event.Screen
 			}
-		} else if event.Screen != nil {
-			screenSize = *event.Screen
 		}
-	}
 
-	return nil
+		if quitRequested || ctx.Err() != nil {
+			return nil
+		}
+
+		renderer.Status(" ghostwire | reconnecting...")
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(reconnectDelay):
+		}
+
+		newSession, err := v.deps.Viewer.Connect(ctx, opts)
+		if err != nil {
+			if reconnectDelay < 10*time.Second {
+				reconnectDelay *= 2
+			}
+			continue
+		}
+		reconnectDelay = time.Second
+		setSession(newSession)
+		info = newSession.Info()
+		screenSize = info.Screen
+		renderer.Resize(cols, rows)
+	}
 }
 
 func statusLine(session port.SessionPort) string {

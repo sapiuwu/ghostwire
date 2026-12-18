@@ -7,3 +7,8 @@ type InputInjectorPort interface {
 	ReleaseAll()
 	Close()
 }
+
+type ClipboardPort interface {
+	ReadText() (string, error)
+	WriteText(text string) error
+}

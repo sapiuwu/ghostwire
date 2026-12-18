@@ -8,8 +8,30 @@ import (
 )
 
 type SessionEvent struct {
-	Frame *screen.ScreenFrame
-	Screen *screen.ScreenSize
+	Frame     *screen.ScreenFrame
+	Screen    *screen.ScreenSize
+	Clipboard *string
+	File      *FileMessage
+}
+
+type FileOp string
+
+const (
+	FileOpOffer    FileOp = "offer"
+	FileOpChunk    FileOp = "chunk"
+	FileOpComplete FileOp = "complete"
+	FileOpError    FileOp = "error"
+)
+
+type FileMessage struct {
+	Op    FileOp
+	ID    string
+	Name  string
+	Size  int64
+	Index int
+	Total int
+	Data  []byte
+	Error string
 }
 
 type SessionInfo struct {
@@ -30,6 +52,8 @@ type SessionPort interface {
 	Info() SessionInfo
 	Events() <-chan SessionEvent
 	SendInput(event input.InputEvent)
+	SendClipboard(text string)
+	SendFile(msg FileMessage)
 	Stats() SessionStats
 	Close(reason string) error
 }

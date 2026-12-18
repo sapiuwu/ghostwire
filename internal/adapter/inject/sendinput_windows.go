@@ -58,17 +58,24 @@ type keybdInput struct {
 	DwExtraInfo uintptr
 }
 
-type hardwareInput struct {
-	UMsg    uint32
-	WParamL uint16
-	WParamH uint16
-}
-
 type winInput struct {
 	Type uint32
-	Mi   mouseInput
-	Ki   keybdInput
-	Hi   hardwareInput
+	_    uint32
+	Data [32]byte
+}
+
+func mouseInputOf(in mouseInput) winInput {
+	var w winInput
+	w.Type = inputMouse
+	*(*mouseInput)(unsafe.Pointer(&w.Data[0])) = in
+	return w
+}
+
+func keybdInputOf(in keybdInput) winInput {
+	var w winInput
+	w.Type = inputKeyboard
+	*(*keybdInput)(unsafe.Pointer(&w.Data[0])) = in
+	return w
 }
 
 var extendedKeys = map[input.Key]bool{
@@ -219,13 +226,10 @@ func (inj *SendInputInjector) keyInput(key input.Key, down bool) winInput {
 	if extendedKeys[key] {
 		flags |= keyEventFExtendedKey
 	}
-	return winInput{
-		Type: inputKeyboard,
-		Ki: keybdInput{
-			WVk:     uint16(key),
-			DwFlags: flags,
-		},
-	}
+	return keybdInputOf(keybdInput{
+		WVk:     uint16(key),
+		DwFlags: flags,
+	})
 }
 
 func (inj *SendInputInjector) textInput(code uint16, down bool) winInput {
@@ -233,13 +237,10 @@ func (inj *SendInputInjector) textInput(code uint16, down bool) winInput {
 	if !down {
 		flags |= keyEventFKeyUp
 	}
-	return winInput{
-		Type: inputKeyboard,
-		Ki: keybdInput{
-			WScan:   code,
-			DwFlags: flags,
-		},
-	}
+	return keybdInputOf(keybdInput{
+		WScan:   code,
+		DwFlags: flags,
+	})
 }
 
 func (inj *SendInputInjector) mouseInput(flags uint32, mouseData uint32, x, y int32) winInput {
@@ -255,15 +256,12 @@ func (inj *SendInputInjector) mouseInput(flags uint32, mouseData uint32, x, y in
 	dy := clamp(float64(y), 0, float64(screenH-1))
 	dxi := uint32(dx * 65535 / float64(screenW-1))
 	dyi := uint32(dy * 65535 / float64(screenH-1))
-	return winInput{
-		Type: inputMouse,
-		Mi: mouseInput{
-			Dx:        int32(dxi),
-			Dy:        int32(dyi),
-			MouseData: mouseData,
-			DwFlags:   flags | mouseEventFAbsolute | mouseEventFMove,
-		},
-	}
+	return mouseInputOf(mouseInput{
+		Dx:        int32(dxi),
+		Dy:        int32(dyi),
+		MouseData: mouseData,
+		DwFlags:   flags | mouseEventFAbsolute | mouseEventFMove,
+	})
 }
 
 func buttonFlags(button input.MouseButton, down bool) uint32 {
@@ -310,5 +308,9 @@ func clamp(val, min, max float64) float64 {
 	}
 	return val
 }
+
+// winInput must match the Windows INPUT layout for amd64: 4-byte type,
+// 4-byte padding, then a 32-byte union (sizeof(INPUT) == 40).
+var _ [40]byte = [unsafe.Sizeof(winInput{})]byte{}
 
 var _ port.InputInjectorPort = (*SendInputInjector)(nil)

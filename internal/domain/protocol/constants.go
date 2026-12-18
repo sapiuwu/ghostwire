@@ -1,13 +1,13 @@
 package protocol
 
 const (
-	ProtocolMagic     uint32 = 0x47575244
-	ProtocolVersion   uint8  = 1
-	HeaderSize        int    = 12
-	MaxPayloadSize    int    = 32 * 1024 * 1024
-	FrameMetaSize     int    = 32
-	InputEventSize    int    = 20
-	MaxFrameRawSize   int    = 64 * 1024 * 1024
+	ProtocolMagic   uint32 = 0x47575244
+	ProtocolVersion uint8  = 1
+	HeaderSize      int    = 12
+	MaxPayloadSize  int    = 32 * 1024 * 1024
+	FrameMetaSize   int    = 32
+	InputEventSize  int    = 20
+	MaxFrameRawSize int    = 64 * 1024 * 1024
 )
 
 type MessageKind uint8
@@ -22,6 +22,8 @@ const (
 	MsgError      MessageKind = 7
 	MsgBye        MessageKind = 8
 	MsgScreenInfo MessageKind = 9
+	MsgClipboard  MessageKind = 10
+	MsgFile       MessageKind = 11
 )
 
 type HeaderFlag uint16
@@ -41,9 +43,10 @@ type FrameEncoding uint8
 const (
 	FrameRaw     FrameEncoding = 0
 	FrameDeflate FrameEncoding = 1
+	FrameDelta   FrameEncoding = 2
 )
 
 const (
-	ServerVersion      = "0.1.0"
-	ClientNameDefault  = "ghostwire-cli"
+	ServerVersion     = "0.1.0"
+	ClientNameDefault = "ghostwire-cli"
 )

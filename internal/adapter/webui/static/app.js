@@ -3,6 +3,7 @@ const $ = (id) => document.getElementById(id);
 const state = {
   ws: null,
   connected: false,
+  connecting: false,
   screenW: 0,
   screenH: 0,
   mods: 0,
@@ -12,6 +13,8 @@ const state = {
 const canvas = $("screen");
 const ctx = canvas.getContext("2d");
 const placeholder = $("placeholder");
+
+let connectTimer = null;
 
 function setStatus(text, cls) {
   const pill = $("statusPill");
@@ -33,12 +36,13 @@ function connectConfig() {
     clientName: $("clientName").value.trim(),
     tls: $("tls").checked,
     insecure: $("insecure").checked,
+    clipboard: $("clipboard").checked,
   };
 }
 
 function refreshButtons() {
-  $("btnConnect").disabled = state.connected;
-  $("btnDisconnect").disabled = !state.connected;
+  $("btnConnect").disabled = state.connected || state.connecting;
+  $("btnDisconnect").disabled = !state.connected && !state.connecting;
 }
 
 function disconnect() {
@@ -47,6 +51,8 @@ function disconnect() {
     state.ws = null;
   }
   state.connected = false;
+  state.connecting = false;
+  if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
   canvas.classList.remove("active");
   placeholder.classList.remove("hidden");
   placeholder.textContent = "Not connected";
@@ -57,14 +63,16 @@ function disconnect() {
 }
 
 function connect() {
-  if (state.connected) return;
+  if (state.connected || state.connecting) return;
   const cfg = connectConfig();
   if (!cfg.address) {
     setMsg("connectMsg", "address is required", true);
     return;
   }
+  state.connecting = true;
   setMsg("connectMsg", "connecting...", false);
   setStatus("connecting", "");
+  refreshButtons();
 
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const url = `${proto}//${location.host}/api/connect/stream`;
@@ -73,13 +81,25 @@ function connect() {
   state.ws = ws;
 
   let pendingFrame = null;
+  let sawFrame = false;
+  let errorShown = false;
+
+  if (connectTimer) clearTimeout(connectTimer);
+  connectTimer = setTimeout(() => {
+    if (state.connecting) {
+      errorShown = true;
+      setMsg("connectMsg",
+        "connection timed out: no response from " + cfg.address +
+        " (is ghostwire serve running there?)", true);
+      setStatus("error", "error");
+      disconnect();
+    }
+  }, 12000);
 
   ws.onopen = () => {
     ws.send(JSON.stringify({ type: "config", config: cfg }));
     state.connected = true;
     refreshButtons();
-    setMsg("connectMsg", "connecting...", false);
-    setStatus("connecting", "");
     placeholder.textContent = "Waiting for first frame...";
   };
 
@@ -90,6 +110,9 @@ function connect() {
     }
     const buf = new Uint8Array(evt.data);
     if (!pendingFrame) return;
+    sawFrame = true;
+    if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
+    state.connecting = false;
     drawFrame(pendingFrame, buf);
     pendingFrame = null;
   };
@@ -100,7 +123,13 @@ function connect() {
     } else if (msg.type === "screen") {
       state.screenW = msg.width;
       state.screenH = msg.height;
+    } else if (msg.type === "clipboard") {
+      $("clipText").value = msg.text || "";
+      setMsg("fileMsg", "clipboard updated from remote", false);
+    } else if (msg.type === "file") {
+      setMsg("fileMsg", "file " + msg.op + ": " + (msg.name || msg.id || ""), false);
     } else if (msg.type === "error") {
+      errorShown = true;
       setMsg("connectMsg", msg.message || "error", true);
       setStatus("error", "error");
       disconnect();
@@ -112,15 +141,20 @@ function connect() {
   }
 
   ws.onerror = () => {
+    errorShown = true;
     setMsg("connectMsg", "websocket error", true);
     setStatus("error", "error");
   };
 
   ws.onclose = () => {
-    if (state.connected) {
+    if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
+    if (state.connected && !sawFrame) {
+      setMsg("connectMsg", "connection closed before any frame arrived", false);
+    } else if (state.connected && !errorShown) {
       setMsg("connectMsg", "connection closed", false);
     }
     state.connected = false;
+    state.connecting = false;
     canvas.classList.remove("active");
     placeholder.classList.remove("hidden");
     placeholder.textContent = "Not connected";
@@ -376,7 +410,11 @@ $("btnServeStart").addEventListener("click", async () => {
       tokenFile: $("tokenFile").value.trim(),
       fps: parseInt($("serveFps").value, 10),
       maxWidth: parseInt($("serveMaxWidth").value, 10),
+      monitor: parseInt($("serveMonitor").value, 10) || 0,
       compress: $("serveCompress").value,
+      receiveDir: $("serveReceiveDir").value.trim(),
+      allowMultiple: $("serveAllowMultiple").checked,
+      clipboard: $("serveClipboard").checked,
     });
     setMsg("serveStats", `sharing screen on ${data.address}`, false);
     $("btnServeStart").disabled = true;
@@ -423,4 +461,37 @@ async function refreshServerStatus() {
 
 $("btnServeStop").disabled = true;
 $("btnDisconnect").disabled = true;
+
+$("btnClipSet").addEventListener("click", () => {
+  sendInput({ type: "clipboard", text: $("clipText").value });
+  setMsg("fileMsg", "clipboard sent to remote", false);
+});
+
+$("btnSendFile").addEventListener("click", async () => {
+  const file = $("fileInput").files[0];
+  if (!file) {
+    setMsg("fileMsg", "choose a file first", true);
+    return;
+  }
+  if (!state.connected) {
+    setMsg("fileMsg", "connect first", true);
+    return;
+  }
+  const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  const chunkSize = 384 * 1024;
+  const total = Math.max(1, Math.ceil(file.size / chunkSize));
+  sendInput({ type: "file", op: "offer", id, name: file.name, size: file.size });
+
+  for (let i = 0; i < total; i++) {
+    const slice = file.slice(i * chunkSize, (i + 1) * chunkSize);
+    const buf = new Uint8Array(await slice.arrayBuffer());
+    let binary = "";
+    for (let j = 0; j < buf.length; j++) binary += String.fromCharCode(buf[j]);
+    sendInput({ type: "file", op: "chunk", id, index: i, total, data: btoa(binary) });
+    setMsg("fileMsg", `sending ${file.name}: ${i + 1}/${total}`, false);
+  }
+  sendInput({ type: "file", op: "complete", id, index: total, total });
+  setMsg("fileMsg", `sent ${file.name} (${file.size} bytes)`, false);
+});
+
 refreshServerStatus();

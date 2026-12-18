@@ -53,7 +53,7 @@ func DecodeFrameMeta(data []byte, offset int) (FrameMeta, error) {
 		return FrameMeta{}, domain.NewError(domain.ErrProtocol,
 			fmt.Sprintf("unsupported pixel format %d", meta.PixelFormat))
 	}
-	if meta.Encoding != uint8(FrameRaw) && meta.Encoding != uint8(FrameDeflate) {
+	if meta.Encoding != uint8(FrameRaw) && meta.Encoding != uint8(FrameDeflate) && meta.Encoding != uint8(FrameDelta) {
 		return FrameMeta{}, domain.NewError(domain.ErrProtocol,
 			fmt.Sprintf("unsupported frame encoding %d", meta.Encoding))
 	}
@@ -70,5 +70,3 @@ func DecodeFrameMeta(data []byte, offset int) (FrameMeta, error) {
 	}
 	return meta, nil
 }
-
-

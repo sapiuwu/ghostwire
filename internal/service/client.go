@@ -17,6 +17,7 @@ import (
 type ClientDeps struct {
 	Transport  port.TransportPort
 	Compressor port.CompressorPort
+	Clipboard  port.ClipboardPort
 	Logger     port.Logger
 }
 
@@ -224,6 +225,7 @@ func (c *ClientService) Connect(ctx context.Context, opts port.ConnectOptions) (
 	// Frame times for FPS calculation
 	frameTimes := make([]int64, 0, 60)
 	var lastSeenAt = time.Now()
+	var deltaBuf []byte
 
 	enqueue := func(event port.SessionEvent) {
 		if event.Frame == nil {
@@ -239,6 +241,9 @@ func (c *ClientService) Connect(ctx context.Context, opts port.ConnectOptions) (
 		queue.Push(event)
 	}
 
+	var cbMu sync.Mutex
+	var lastRemoteClip string
+
 	processMessage := func(msg protocol.DecodedMessage) error {
 		lastSeenAt = time.Now()
 		switch msg.Kind {
@@ -249,7 +254,8 @@ func (c *ClientService) Connect(ctx context.Context, opts port.ConnectOptions) (
 			}
 			body := msg.Payload[protocol.FrameMetaSize:]
 			var pixels []byte
-			if meta.Encoding == uint8(protocol.FrameDeflate) {
+			switch protocol.FrameEncoding(meta.Encoding) {
+			case protocol.FrameDeflate:
 				if c.deps.Compressor.Name() != "deflate" {
 					return domain.NewError(domain.ErrProtocol, "frame is deflated but no decompressor configured")
 				}
@@ -257,7 +263,17 @@ func (c *ClientService) Connect(ctx context.Context, opts port.ConnectOptions) (
 				if err != nil {
 					return err
 				}
-			} else {
+			case protocol.FrameDelta:
+				if cap(deltaBuf) < int(meta.RawLength) {
+					deltaBuf = make([]byte, meta.RawLength)
+				}
+				scratch := deltaBuf[:meta.RawLength]
+				if err := protocol.DecodeDelta(body, scratch, int(meta.Width), int(meta.Height)); err != nil {
+					return err
+				}
+				pixels = make([]byte, meta.RawLength)
+				copy(pixels, scratch)
+			default:
 				pixels = body
 			}
 			if len(pixels) != int(meta.RawLength) {
@@ -286,6 +302,38 @@ func (c *ClientService) Connect(ctx context.Context, opts port.ConnectOptions) (
 			}
 			info.Screen = screen.ScreenSize{Width: si.Width, Height: si.Height}
 			enqueue(port.SessionEvent{Screen: &info.Screen})
+
+		case protocol.MsgClipboard:
+			payload, err := protocol.DecodeControlPayload(msg)
+			if err != nil {
+				return err
+			}
+			cb, err := protocol.DecodeClipboard(payload)
+			if err != nil {
+				return err
+			}
+			if opts.Clipboard && c.deps.Clipboard != nil {
+				cbMu.Lock()
+				lastRemoteClip = cb.Text
+				cbMu.Unlock()
+				if err := c.deps.Clipboard.WriteText(cb.Text); err != nil {
+					c.deps.Logger.Debug("clipboard write failed", map[string]any{"error": err.Error()})
+				}
+			}
+			text := cb.Text
+			enqueue(port.SessionEvent{Clipboard: &text})
+
+		case protocol.MsgFile:
+			payload, err := protocol.DecodeControlPayload(msg)
+			if err != nil {
+				return err
+			}
+			fp, err := protocol.DecodeFile(payload)
+			if err != nil {
+				return err
+			}
+			fm := fileMessageFromProtocol(fp)
+			enqueue(port.SessionEvent{File: &fm})
 
 		case protocol.MsgPing:
 			payload, err := protocol.DecodeControlPayload(msg)
@@ -388,6 +436,39 @@ func (c *ClientService) Connect(ctx context.Context, opts port.ConnectOptions) (
 		}
 	}()
 
+	if opts.Clipboard && c.deps.Clipboard != nil {
+		go func() {
+			ticker := time.NewTicker(1 * time.Second)
+			defer ticker.Stop()
+			var lastLocal string
+			init := false
+			for range ticker.C {
+				mu.Lock()
+				isClosed := closed
+				mu.Unlock()
+				if isClosed {
+					return
+				}
+				text, err := c.deps.Clipboard.ReadText()
+				if err != nil {
+					continue
+				}
+				cbMu.Lock()
+				remote := lastRemoteClip
+				cbMu.Unlock()
+				if init && text == lastLocal {
+					continue
+				}
+				init = true
+				lastLocal = text
+				if text == remote {
+					continue
+				}
+				conn.Write(protocol.EncodeJSONMessage(protocol.MsgClipboard, protocol.ClipboardPayload{Text: text}))
+			}
+		}()
+	}
+
 	session := &clientSession{
 		info:     &info,
 		stats:    stats,
@@ -445,6 +526,26 @@ func (s *clientSession) SendInput(event input.InputEvent) {
 		return
 	}
 	s.conn.Write(protocol.EncodeMessage(protocol.MsgInput, input.EncodeInputEvent(event), 0))
+}
+
+func (s *clientSession) SendClipboard(text string) {
+	s.mu.Lock()
+	closed := *s.closed
+	s.mu.Unlock()
+	if closed {
+		return
+	}
+	s.conn.Write(protocol.EncodeJSONMessage(protocol.MsgClipboard, protocol.ClipboardPayload{Text: text}))
+}
+
+func (s *clientSession) SendFile(msg port.FileMessage) {
+	s.mu.Lock()
+	closed := *s.closed
+	s.mu.Unlock()
+	if closed {
+		return
+	}
+	s.conn.Write(protocol.EncodeJSONMessage(protocol.MsgFile, fileMessageToProtocol(msg)))
 }
 
 func (s *clientSession) Stats() port.SessionStats {

@@ -45,6 +45,129 @@ type ScreenInfoPayload struct {
 	Height int `json:"height"`
 }
 
+type ClipboardPayload struct {
+	Text string `json:"text"`
+}
+
+const (
+	ClipboardMaxLen = 256 * 1024
+)
+
+func EncodeClipboard(payload ClipboardPayload) []byte {
+	b, _ := json.Marshal(map[string]any{"text": payload.Text})
+	return b
+}
+
+func DecodeClipboard(payload []byte) (ClipboardPayload, error) {
+	obj, err := parseObject(payload)
+	if err != nil {
+		return ClipboardPayload{}, err
+	}
+	text, err := requireString(obj, "text", ClipboardMaxLen)
+	if err != nil {
+		return ClipboardPayload{}, err
+	}
+	return ClipboardPayload{Text: text}, nil
+}
+
+type FileOp string
+
+const (
+	FileOpOffer    FileOp = "offer"
+	FileOpChunk    FileOp = "chunk"
+	FileOpComplete FileOp = "complete"
+	FileOpError    FileOp = "error"
+)
+
+const (
+	FileChunkMaxLen = 512 * 1024
+	FileNameMaxLen  = 512
+)
+
+type FilePayload struct {
+	Op    FileOp `json:"op"`
+	ID    string `json:"id"`
+	Name  string `json:"name,omitempty"`
+	Size  int64  `json:"size,omitempty"`
+	Index int    `json:"index,omitempty"`
+	Total int    `json:"total,omitempty"`
+	Data  string `json:"data,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
+func EncodeFile(payload FilePayload) []byte {
+	out := map[string]any{"op": string(payload.Op), "id": payload.ID}
+	if payload.Name != "" {
+		out["name"] = payload.Name
+	}
+	if payload.Size != 0 {
+		out["size"] = payload.Size
+	}
+	if payload.Index != 0 {
+		out["index"] = payload.Index
+	}
+	if payload.Total != 0 {
+		out["total"] = payload.Total
+	}
+	if payload.Data != "" {
+		out["data"] = payload.Data
+	}
+	if payload.Error != "" {
+		out["error"] = payload.Error
+	}
+	b, _ := json.Marshal(out)
+	return b
+}
+
+func DecodeFile(payload []byte) (FilePayload, error) {
+	obj, err := parseObject(payload)
+	if err != nil {
+		return FilePayload{}, err
+	}
+	opRaw, err := requireString(obj, "op", 32)
+	if err != nil {
+		return FilePayload{}, err
+	}
+	switch FileOp(opRaw) {
+	case FileOpOffer, FileOpChunk, FileOpComplete, FileOpError:
+	default:
+		return FilePayload{}, domain.NewError(domain.ErrProtocol, "invalid file op")
+	}
+	id, err := requireString(obj, "id", 64)
+	if err != nil {
+		return FilePayload{}, err
+	}
+	name, err := optionalString(obj, "name", FileNameMaxLen)
+	if err != nil {
+		return FilePayload{}, err
+	}
+	data, err := optionalString(obj, "data", FileChunkMaxLen*2)
+	if err != nil {
+		return FilePayload{}, err
+	}
+	errMsg, err := optionalString(obj, "error", 512)
+	if err != nil {
+		return FilePayload{}, err
+	}
+	fp := FilePayload{Op: FileOp(opRaw), ID: id, Name: name, Data: data, Error: errMsg}
+	if v, err := optionalInt(obj, "size"); err != nil {
+		return FilePayload{}, err
+	} else if v != nil {
+		fp.Size = int64(*v)
+	}
+	if v, err := optionalInt(obj, "index"); err != nil {
+		return FilePayload{}, err
+	} else if v != nil {
+		fp.Index = *v
+	}
+	if v, err := optionalInt(obj, "total"); err != nil {
+		return FilePayload{}, err
+	} else if v != nil {
+		fp.Total = *v
+	}
+	return fp, nil
+}
+
 func parseObject(payload []byte) (map[string]any, error) {
 	var value any
 	if err := json.Unmarshal(payload, &value); err != nil {

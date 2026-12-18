@@ -4,6 +4,7 @@ import "ghostwire/internal/domain/screen"
 
 type CaptureOptions struct {
 	MaxWidth int
+	Monitor  int
 }
 
 type ScreenCapturerPort interface {

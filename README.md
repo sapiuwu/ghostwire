@@ -17,10 +17,16 @@ and controlling the live screen, managing tokens, and sharing this machine's own
 - **Full input injection** — keyboard, mouse, scroll, text (Unicode) via the Windows SendInput API
 - **Custom protocol (GWRD)** — lightweight binary protocol, conceptually similar to RDP
 - **TLS support** — encrypt connections via TLS (SChannel on Windows)
-- **Deflate compression** — real-time frame compression (`compress/flate` level 1)
-- **Backpressure handling** — server pauses/resumes when the client can't keep up
-- **Keepalive & timeout** — detect dead connections, automatic reconnect
-- **Optional Web UI** — `ghostwire gui` for a browser-based viewer (no cgo)
+- **Frame compression** — `deflate` (zlib) or `delta` (dirty-rectangle)
+- **Clipboard sync** — copy/paste between viewer and remote
+- **File transfer** — `ghostwire put` sends files to the server
+- **Multiple viewers** — more than one viewer at a time (`--allow-multiple`)
+- **Monitor selection** — capture a specific monitor (`--monitor N`)
+- **Session recording** — record captured frames to a `.gwr` file (`--record`)
+- **Backpressure handling** — server pauses/resumes when a client can't keep up
+- **Keepalive & timeout** — detect dead connections, automatic reconnect in the viewer
+- **Auth rate limiting** — throttles repeated failed token attempts
+- **Web UI optional** — `ghostwire gui` for a browser-based viewer (no cgo), with optional TLS
 - **Single binary** — one executable, zero runtime dependencies
 
 ## Requirements
@@ -147,7 +153,12 @@ Serves this machine's screen to connected clients.
 | `--token-file` | `ghostwire.token` | Path to token file (working directory) |
 | `--fps` | `10` | Capture frame rate (1-60) |
 | `--max-width` | `1600` | Max frame width in pixels (0 = native) |
-| `--compress` | `deflate` | Frame compression (`deflate` or `none`) |
+| `--monitor` | `0` | Monitor index to capture (0 = primary) |
+| `--compress` | `deflate` | Frame compression (`deflate`, `delta`, or `none`) |
+| `--allow-multiple` | `false` | Allow more than one viewer at a time |
+| `--clipboard` | `false` | Sync the clipboard with viewers |
+| `--receive-dir` | - | Directory to receive files from viewers (disabled if empty) |
+| `--record` | - | Record captured frames to a `.gwr` file |
 | `--tls-cert` | - | TLS certificate path (PEM) |
 | `--tls-key` | - | TLS private key path (PEM) |
 | `--ping-interval` | `5000` | Keepalive ping interval (ms) |
@@ -157,6 +168,8 @@ Serves this machine's screen to connected clients.
 ```bash
 ghostwire serve --token secret123 --fps 15 --max-width 1280
 ghostwire serve --token secret123 --tls-cert cert.pem --tls-key key.pem
+ghostwire serve --token secret123 --compress delta --allow-multiple
+ghostwire serve --token secret123 --clipboard --receive-dir ./incoming --record session.gwr
 GHOSTWIRE_TOKEN=secret123 ghostwire serve
 ghostwire serve                      # token taken from the token file
 ```
@@ -170,6 +183,7 @@ Connects to a server, displays the screen in the terminal, and controls the remo
 | `-t, --token` | _(required)_ | Auth token (env: `GHOSTWIRE_TOKEN`; fallback: token file) |
 | `--token-file` | `ghostwire.token` | Path to token file (working directory) |
 | `-n, --name` | `ghostwire-cli` | Client name shown to the server |
+| `--clipboard` | `false` | Sync the clipboard with the server |
 | `--tls` | `false` | Use TLS for the connection |
 | `--ca-cert` | - | Custom CA certificate (PEM) |
 | `--insecure` | `false` | Skip server certificate verification |
@@ -178,6 +192,27 @@ Connects to a server, displays the screen in the terminal, and controls the remo
 | `--log-level` | `info` | Log verbosity |
 
 **Keyboard shortcut (viewer):** `Ctrl+Q` exits the session. All other input is forwarded to the remote.
+
+If the connection drops unexpectedly, the viewer reconnects automatically with exponential backoff.
+
+### `ghostwire put <host:port> <local-file>`
+
+Sends a file to a server that was started with `--receive-dir`. The file is stored
+under the directory with its base name (sanitized, de-duplicated with a numeric suffix).
+
+| Flag | Default | Description |
+|---|---|---|
+| `-t, --token` | _(required)_ | Auth token (env: `GHOSTWIRE_TOKEN`; fallback: token file) |
+| `--token-file` | `ghostwire.token` | Path to token file (working directory) |
+| `-n, --name` | `ghostwire-put` | Client name shown to the server |
+| `--remote-name` | _(local base name)_ | File name to store on the server |
+| `--tls` | `false` | Use TLS for the connection |
+| `--ca-cert` | - | Custom CA certificate (PEM) |
+| `--insecure` | `false` | Skip server certificate verification |
+
+```bash
+ghostwire put 192.168.1.20:5901 ./report.pdf --token secret123
+```
 
 ### `ghostwire info <host:port>`
 
@@ -211,6 +246,8 @@ control a remote screen, share this screen, and manage tokens.
 | `-t, --token` | _(empty)_ | UI access token (env: `GHOSTWIRE_TOKEN`; fallback: token file) |
 | `--token-file` | `ghostwire.token` | Path to UI token file (working directory) |
 | `--allow-remote` | `false` | Allow binding a non-loopback address (risky) |
+| `--tls-cert` | - | TLS certificate path (PEM) for the web UI |
+| `--tls-key` | - | TLS private key path (PEM) for the web UI |
 | `--log-level` | `info` | Log verbosity |
 
 ```bash
@@ -233,11 +270,13 @@ Use `--listen 0.0.0.0:0` for a random port; the actual address is printed to std
   are behind auth.
 - Connection config (including the remote token) is sent as the **first WebSocket
   message**, not a query string, so it is not recorded in proxy/history logs.
-- The UI has no built-in TLS — for internet access, put it behind a reverse proxy
-  (Nginx/Caddy) or use an SSH tunnel.
+- Serve the UI over TLS with `--tls-cert`/`--tls-key`; for internet access you can
+  also put it behind a reverse proxy (Nginx/Caddy) or use an SSH tunnel.
 
 On the web page you can: **Connect** (viewer in a `<canvas>`), **Info**, **Token**
-(Generate/Load/Save/Copy), and **Share this screen** (start/stop the GDI server).
+(Generate/Load/Save/Copy), **Files** (upload to the server, send/read the clipboard,
+when the server enables `--receive-dir`/`--clipboard`), and **Share this screen**
+(start/stop the GDI server).
 
 ### `ghostwire token generate`
 
@@ -360,6 +399,8 @@ Offset  Size  Field
 | Error | 7 | Both | JSON: `{code, message}` |
 | Bye | 8 | Both | JSON: `{reason}` |
 | ScreenInfo | 9 | Server → Client | JSON: `{width, height}` |
+| Clipboard | 10 | Both | JSON: `{text}` |
+| File | 11 | Client → Server | JSON: `{op, id, name?, size?, index?, total?, data?, error?}` |
 
 ### Frame Format
 
@@ -374,7 +415,7 @@ Offset  Size  Field
 16      2     Width
 18      2     Height
 20      1     Pixel format (0 = BGRA8)
-21      1     Encoding (0 = Raw, 1 = Deflate)
+21      1     Encoding (0 = Raw, 1 = Deflate, 2 = Delta)
 22      4     Raw length (must = width × height × 4)
 26      6     Reserved
 ```
@@ -425,6 +466,7 @@ Client                          Server
 - Token is generated from `crypto/rand` (32 bytes), not a guessable PRNG
 - Token file is written with `0600` permissions
 - TLS is optional; self-signed certificates supported via `--insecure`
+- Failed auth attempts are rate limited (10 per minute per server), limiting brute force
 - Token is never logged
 
 ## Testing

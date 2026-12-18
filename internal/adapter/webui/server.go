@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"embed"
 	"encoding/base64"
 	"encoding/json"
@@ -44,6 +45,8 @@ type GuiConfig struct {
 	OpenURL     string
 	Token       string
 	AllowRemote bool
+	TlsCert     string
+	TlsKey      string
 }
 
 type guiServer struct {
@@ -149,6 +152,7 @@ type connectRequest struct {
 	Tls                bool   `json:"tls"`
 	CaCert             string `json:"caCert"`
 	Insecure           bool   `json:"insecure"`
+	Clipboard          bool   `json:"clipboard"`
 	PingIntervalMs     int    `json:"pingIntervalMs"`
 	PingTimeoutMs      int    `json:"pingTimeoutMs"`
 	HandshakeTimeoutMs int    `json:"handshakeTimeoutMs"`
@@ -160,7 +164,11 @@ type serveRequest struct {
 	TokenFile      string `json:"tokenFile"`
 	Fps            int    `json:"fps"`
 	MaxWidth       int    `json:"maxWidth"`
+	Monitor        int    `json:"monitor"`
 	Compress       string `json:"compress"`
+	AllowMultiple  bool   `json:"allowMultiple"`
+	Clipboard      bool   `json:"clipboard"`
+	ReceiveDir     string `json:"receiveDir"`
 	TlsCert        string `json:"tlsCert"`
 	TlsKey         string `json:"tlsKey"`
 	PingIntervalMs int    `json:"pingIntervalMs"`
@@ -189,6 +197,16 @@ func (g *guiServer) Run(ctx context.Context, cfg GuiConfig) error {
 	}
 	defer listener.Close()
 
+	scheme := "http"
+	if cfg.TlsCert != "" && cfg.TlsKey != "" {
+		cert, err := tls.LoadX509KeyPair(cfg.TlsCert, cfg.TlsKey)
+		if err != nil {
+			return domain.WrapError(err, domain.ErrConfig, "gui: failed to load TLS certificate")
+		}
+		listener = tls.NewListener(listener, &tls.Config{Certificates: []tls.Certificate{cert}})
+		scheme = "https"
+	}
+
 	mux := http.NewServeMux()
 	g.registerRoutes(mux)
 
@@ -204,11 +222,11 @@ func (g *guiServer) Run(ctx context.Context, cfg GuiConfig) error {
 	g.server.Stop()
 
 	addr := listener.Addr().String()
-	url := fmt.Sprintf("http://%s/", addr)
+	url := fmt.Sprintf("%s://%s/", scheme, addr)
 	if g.auth.token != "" {
 		url += "?token=" + g.auth.token
 	}
-	fmt.Fprintf(os.Stderr, "gui: serving at http://%s\n", addr)
+	fmt.Fprintf(os.Stderr, "gui: serving at %s\n", url)
 	if !isLoopbackHost(listener.Addr()) {
 		fmt.Fprintf(os.Stderr, "gui: WARNING: listening on a non-loopback address; the UI can control input and holds tokens\n")
 	}
@@ -439,6 +457,7 @@ func resolveConnectOptions(req connectRequest) (port.ConnectOptions, error) {
 		Address:            req.Address,
 		Token:              token,
 		ClientName:         name,
+		Clipboard:          req.Clipboard,
 		HandshakeTimeoutMs: defaultInt(req.HandshakeTimeoutMs, 10000),
 		PingIntervalMs:     defaultInt(req.PingIntervalMs, 5000),
 		PingTimeoutMs:      defaultInt(req.PingTimeoutMs, 15000),
@@ -463,7 +482,11 @@ func resolveServeOptions(req serveRequest) (port.ServeOptions, error) {
 		Token:              token,
 		Fps:                defaultInt(req.Fps, 10),
 		MaxWidth:           defaultInt(req.MaxWidth, 1600),
+		Monitor:            req.Monitor,
 		Compress:           defaultString(req.Compress, "deflate"),
+		AllowMultiple:      req.AllowMultiple,
+		Clipboard:          req.Clipboard,
+		ReceiveDir:         req.ReceiveDir,
 		HandshakeTimeoutMs: 10000,
 		PingIntervalMs:     defaultInt(req.PingIntervalMs, 5000),
 		PingTimeoutMs:      defaultInt(req.PingTimeoutMs, 15000),
@@ -546,7 +569,7 @@ func (g *guiServer) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var envelope struct {
-		Type string         `json:"type"`
+		Type   string         `json:"type"`
 		Config connectRequest `json:"config"`
 	}
 	if err := json.Unmarshal(payload, &envelope); err != nil || envelope.Type != "config" {
@@ -774,6 +797,23 @@ func (h *streamHandle) forward(ev port.SessionEvent) error {
 			"height": ev.Screen.Height,
 		}))
 	}
+	if ev.Clipboard != nil {
+		return h.ws.WriteText(mustJSON(map[string]any{
+			"type": "clipboard",
+			"text": *ev.Clipboard,
+		}))
+	}
+	if ev.File != nil {
+		msg := map[string]any{
+			"type": "file",
+			"op":   string(ev.File.Op),
+			"id":   ev.File.ID,
+		}
+		if ev.File.Name != "" {
+			msg["name"] = ev.File.Name
+		}
+		return h.ws.WriteText(mustJSON(msg))
+	}
 	return nil
 }
 
@@ -853,6 +893,26 @@ func (h *streamHandle) readInputs() {
 			h.setScreen(msg.Width, msg.Height)
 			continue
 		}
+		if msg.Type == "clipboard" {
+			h.session.SendClipboard(msg.Text)
+			continue
+		}
+		if msg.Type == "file" {
+			data, err := base64.StdEncoding.DecodeString(msg.Data)
+			if err != nil {
+				continue
+			}
+			h.session.SendFile(port.FileMessage{
+				Op:    port.FileOp(msg.Op),
+				ID:    msg.ID,
+				Name:  msg.Name,
+				Size:  msg.Size,
+				Index: msg.Index,
+				Total: msg.Total,
+				Data:  data,
+			})
+			continue
+		}
 		screenW, screenH := h.screenSize()
 		for _, ev := range msg.toEvents(screenW, screenH) {
 			h.session.SendInput(ev)
@@ -875,6 +935,13 @@ type inputMessage struct {
 	Width     int      `json:"width"`
 	Height    int      `json:"height"`
 	Events    []string `json:"events"`
+	Op        string   `json:"op"`
+	ID        string   `json:"id"`
+	Name      string   `json:"name"`
+	Size      int64    `json:"size"`
+	Index     int      `json:"index"`
+	Total     int      `json:"total"`
+	Data      string   `json:"data"`
 }
 
 func (m inputMessage) toEvents(screenW, screenH int) []input.InputEvent {
@@ -996,10 +1063,10 @@ func (r *serverRunner) Stop() bool {
 }
 
 type serverStatus struct {
-	Running bool           `json:"running"`
-	Address string         `json:"address,omitempty"`
-	Fps     int            `json:"fps,omitempty"`
-	MaxW    int            `json:"maxWidth,omitempty"`
+	Running bool             `json:"running"`
+	Address string           `json:"address,omitempty"`
+	Fps     int              `json:"fps,omitempty"`
+	MaxW    int              `json:"maxWidth,omitempty"`
 	Stats   port.ServerStats `json:"stats"`
 }
 

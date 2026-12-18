@@ -35,12 +35,26 @@
         <label>Client name <input id="clientName" placeholder="ghostwire-web" /></label>
         <label class="inline"><input id="tls" type="checkbox" /> Use TLS</label>
         <label class="inline"><input id="insecure" type="checkbox" /> Skip TLS verification</label>
+        <label class="inline"><input id="clipboard" type="checkbox" /> Sync clipboard</label>
         <div class="row">
           <button id="btnConnect" class="primary">Connect</button>
           <button id="btnInfo">Info</button>
           <button id="btnDisconnect" disabled>Disconnect</button>
         </div>
         <pre id="connectMsg" class="msg"></pre>
+      </section>
+
+      <section class="panel">
+        <h2>Files</h2>
+        <label>Upload to server <input id="fileInput" type="file" /></label>
+        <div class="row">
+          <button id="btnSendFile">Send file</button>
+        </div>
+        <label>Clipboard <input id="clipText" class="grow" placeholder="remote clipboard" /></label>
+        <div class="row">
+          <button id="btnClipSet">Send to remote</button>
+        </div>
+        <pre id="fileMsg" class="msg"></pre>
       </section>
 
       <section class="panel">
@@ -70,8 +84,15 @@
           <select id="serveCompress">
             <option value="deflate">deflate</option>
             <option value="none">none</option>
+            <option value="delta">delta</option>
           </select>
         </label>
+        <div class="grid2">
+          <label>Monitor <input id="serveMonitor" type="number" min="0" value="0" /></label>
+          <label>Receive dir <input id="serveReceiveDir" placeholder="(disabled)" /></label>
+        </div>
+        <label class="inline"><input id="serveAllowMultiple" type="checkbox" /> Allow multiple viewers</label>
+        <label class="inline"><input id="serveClipboard" type="checkbox" /> Sync clipboard</label>
         <div class="row">
           <button id="btnServeStart" class="primary">Start</button>
           <button id="btnServeStop" disabled>Stop</button>

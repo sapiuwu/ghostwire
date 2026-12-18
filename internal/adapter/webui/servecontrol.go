@@ -68,4 +68,3 @@ func (m *managedServer) Stop() {
 	m.cancel()
 	<-m.done
 }
-

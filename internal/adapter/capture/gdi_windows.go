@@ -3,7 +3,6 @@
 package capture
 
 import (
-	"math"
 	"syscall"
 	"time"
 	"unsafe"
@@ -17,9 +16,11 @@ var (
 	moduser32 = syscall.NewLazyDLL("user32.dll")
 	modgdi32  = syscall.NewLazyDLL("gdi32.dll")
 
-	procGetSystemMetrics  = moduser32.NewProc("GetSystemMetrics")
-	procGetDC             = moduser32.NewProc("GetDC")
-	procReleaseDC         = moduser32.NewProc("ReleaseDC")
+	procGetSystemMetrics    = moduser32.NewProc("GetSystemMetrics")
+	procGetDC               = moduser32.NewProc("GetDC")
+	procReleaseDC           = moduser32.NewProc("ReleaseDC")
+	procEnumDisplayMonitors = moduser32.NewProc("EnumDisplayMonitors")
+	procGetMonitorInfoW     = moduser32.NewProc("GetMonitorInfoW")
 
 	procCreateCompatibleDC = modgdi32.NewProc("CreateCompatibleDC")
 	procDeleteDC           = modgdi32.NewProc("DeleteDC")
@@ -67,9 +68,12 @@ type bitmapInfo struct {
 
 type GdiCapturer struct {
 	maxWidth  int
+	monitor   int
 	started   bool
 	screenW   int
 	screenH   int
+	originX   int
+	originY   int
 	frameW    int
 	frameH    int
 	buffers   [][]byte
@@ -90,6 +94,7 @@ func NewGdiCapturer() *GdiCapturer {
 
 func (c *GdiCapturer) Start(opts port.CaptureOptions) error {
 	c.maxWidth = opts.MaxWidth
+	c.monitor = opts.Monitor
 	c.started = true
 	if err := c.ensureTargets(); err != nil {
 		return err
@@ -210,7 +215,7 @@ func (c *GdiCapturer) blitToDib() bool {
 	if c.screenW == c.frameW && c.screenH == c.frameH {
 		r, _, _ := procBitBlt.Call(
 			c.memDC, 0, 0, uintptr(c.frameW), uintptr(c.frameH),
-			c.screenDC, 0, 0, srcCopy,
+			c.screenDC, uintptr(c.originX), uintptr(c.originY), srcCopy,
 		)
 		if r == 0 {
 			return false
@@ -219,7 +224,7 @@ func (c *GdiCapturer) blitToDib() bool {
 		procSetStretchBltMode.Call(c.memDC, halftone)
 		r, _, _ := procStretchBlt.Call(
 			c.memDC, 0, 0, uintptr(c.frameW), uintptr(c.frameH),
-			c.screenDC, 0, 0, uintptr(c.screenW), uintptr(c.screenH),
+			c.screenDC, uintptr(c.originX), uintptr(c.originY), uintptr(c.screenW), uintptr(c.screenH),
 			srcCopy,
 		)
 		if r == 0 {
@@ -241,6 +246,12 @@ func (c *GdiCapturer) copyDibToBuffer() {
 }
 
 func (c *GdiCapturer) refreshScreenSize() {
+	if x, y, w, h, ok := monitorRect(c.monitor); ok {
+		c.originX, c.originY = x, y
+		c.screenW, c.screenH = w, h
+		return
+	}
+	c.originX, c.originY = 0, 0
 	w := getSystemMetrics(smCxScreen)
 	h := getSystemMetrics(smCyScreen)
 	if w > 0 {
@@ -255,16 +266,55 @@ func (c *GdiCapturer) refreshScreenSize() {
 	}
 }
 
+type rect struct {
+	Left   int32
+	Top    int32
+	Right  int32
+	Bottom int32
+}
+
+type monitorInfo struct {
+	Size    uint32
+	Monitor rect
+	Work    rect
+	Flags   uint32
+}
+
+func monitorRect(index int) (int, int, int, int, bool) {
+	if index < 0 {
+		return 0, 0, 0, 0, false
+	}
+	var count int
+	var mon rect
+	cb := syscall.NewCallback(func(hMonitor uintptr, hdc uintptr, lprc uintptr, data uintptr) uintptr {
+		if count == index {
+			var mi monitorInfo
+			mi.Size = uint32(unsafe.Sizeof(mi))
+			r, _, _ := procGetMonitorInfoW.Call(hMonitor, uintptr(unsafe.Pointer(&mi)))
+			if r != 0 {
+				mon = mi.Monitor
+			}
+		}
+		count++
+		return 1
+	})
+	procEnumDisplayMonitors.Call(0, 0, cb, 0)
+	if count <= index {
+		return 0, 0, 0, 0, false
+	}
+	w := int(mon.Right - mon.Left)
+	h := int(mon.Bottom - mon.Top)
+	if w <= 0 || h <= 0 {
+		return 0, 0, 0, 0, false
+	}
+	return int(mon.Left), int(mon.Top), w, h, true
+}
+
 func (c *GdiCapturer) targetSize() (int, int) {
 	if c.screenW == 0 || c.screenH == 0 {
 		c.refreshScreenSize()
 	}
-	if c.maxWidth <= 0 || c.screenW <= c.maxWidth {
-		return c.screenW, c.screenH
-	}
-	w := int(math.Max(1, float64(c.maxWidth)))
-	h := int(math.Max(1, math.Round(float64(c.screenH)*float64(w)/float64(c.screenW))))
-	return w, h
+	return computeTargetSize(c.screenW, c.screenH, c.maxWidth)
 }
 
 func (c *GdiCapturer) releaseBitmap() {
@@ -295,5 +345,7 @@ func getSystemMetrics(index int) int {
 	r, _, _ := procGetSystemMetrics.Call(uintptr(index))
 	return int(r)
 }
+
+var _ [40]byte = [unsafe.Sizeof(bitmapInfoHeader{})]byte{}
 
 var _ port.ScreenCapturerPort = (*GdiCapturer)(nil)

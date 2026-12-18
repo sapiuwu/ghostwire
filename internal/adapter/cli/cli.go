@@ -15,6 +15,7 @@ type CliHandlers struct {
 	Serve     func(opts port.ServeOptions, ctx context.Context) error
 	Connect   func(opts port.ConnectOptions, ctx context.Context) error
 	FetchInfo func(opts port.ConnectOptions) (port.SessionInfo, error)
+	PutFile   func(opts port.ConnectOptions, path string, remote string) error
 	Gui       func(opts GuiOptions) error
 }
 
@@ -22,6 +23,8 @@ type GuiOptions struct {
 	Address     string
 	Token       string
 	AllowRemote bool
+	TlsCert     string
+	TlsKey      string
 }
 
 const handshakeTimeoutMs = 10000
@@ -35,11 +38,13 @@ func CreateCli(handlers CliHandlers, ctx context.Context, cancel context.CancelF
 
 	// serve command
 	var serveAddr, serveToken, serveTokenFile string
-	var serveFps, serveMaxWidth int
+	var serveFps, serveMaxWidth, serveMonitor int
 	var serveCompress string
 	var serveTlsCert, serveTlsKey string
 	var servePingInterval, servePingTimeout int
 	var serveLogLevel string
+	var serveAllowMultiple, serveClipboard bool
+	var serveReceiveDir, serveRecord string
 
 	serveCmd := &cobra.Command{
 		Use:   "serve",
@@ -58,7 +63,12 @@ func CreateCli(handlers CliHandlers, ctx context.Context, cancel context.CancelF
 				Token:              token,
 				Fps:                serveFps,
 				MaxWidth:           serveMaxWidth,
+				Monitor:            serveMonitor,
 				Compress:           serveCompress,
+				AllowMultiple:      serveAllowMultiple,
+				ReceiveDir:         serveReceiveDir,
+				RecordPath:         serveRecord,
+				Clipboard:          serveClipboard,
 				HandshakeTimeoutMs: handshakeTimeoutMs,
 				PingIntervalMs:     servePingInterval,
 				PingTimeoutMs:      servePingTimeout,
@@ -74,7 +84,12 @@ func CreateCli(handlers CliHandlers, ctx context.Context, cancel context.CancelF
 	serveCmd.Flags().StringVar(&serveTokenFile, "token-file", "", "auth token file (default ghostwire.token)")
 	serveCmd.Flags().IntVar(&serveFps, "fps", 10, "capture frame rate (1-60)")
 	serveCmd.Flags().IntVar(&serveMaxWidth, "max-width", 1600, "max frame width in pixels, 0 = native")
+	serveCmd.Flags().IntVar(&serveMonitor, "monitor", 0, "monitor index to capture (0 = primary)")
 	serveCmd.Flags().StringVar(&serveCompress, "compress", "deflate", "frame compression (deflate|none)")
+	serveCmd.Flags().BoolVar(&serveAllowMultiple, "allow-multiple", false, "allow more than one viewer at a time")
+	serveCmd.Flags().BoolVar(&serveClipboard, "clipboard", false, "sync the clipboard with viewers")
+	serveCmd.Flags().StringVar(&serveReceiveDir, "receive-dir", "", "directory to receive files from viewers (disabled if empty)")
+	serveCmd.Flags().StringVar(&serveRecord, "record", "", "record captured frames to a .gwr file")
 	serveCmd.Flags().StringVar(&serveTlsCert, "tls-cert", "", "TLS certificate path (PEM)")
 	serveCmd.Flags().StringVar(&serveTlsKey, "tls-key", "", "TLS private key path (PEM)")
 	serveCmd.Flags().IntVar(&servePingInterval, "ping-interval", 5000, "keepalive ping interval (ms)")
@@ -86,6 +101,7 @@ func CreateCli(handlers CliHandlers, ctx context.Context, cancel context.CancelF
 	var connectTls bool
 	var connectCaCert string
 	var connectInsecure bool
+	var connectClipboard bool
 	var connectPingInterval, connectPingTimeout int
 	var connectLogLevel string
 
@@ -107,6 +123,7 @@ func CreateCli(handlers CliHandlers, ctx context.Context, cancel context.CancelF
 				Address:            connectAddr,
 				Token:              token,
 				ClientName:         connectName,
+				Clipboard:          connectClipboard,
 				HandshakeTimeoutMs: handshakeTimeoutMs,
 				PingIntervalMs:     connectPingInterval,
 				PingTimeoutMs:      connectPingTimeout,
@@ -123,6 +140,7 @@ func CreateCli(handlers CliHandlers, ctx context.Context, cancel context.CancelF
 	connectCmd.Flags().StringVarP(&connectToken, "token", "t", "", "auth token (env: GHOSTWIRE_TOKEN, fallback: token file)")
 	connectCmd.Flags().StringVar(&connectTokenFile, "token-file", "", "auth token file (default ghostwire.token)")
 	connectCmd.Flags().StringVarP(&connectName, "name", "n", "ghostwire-cli", "client name shown to the server")
+	connectCmd.Flags().BoolVar(&connectClipboard, "clipboard", false, "sync the clipboard with the server")
 	connectCmd.Flags().BoolVar(&connectTls, "tls", false, "use TLS for the connection")
 	connectCmd.Flags().StringVar(&connectCaCert, "ca-cert", "", "custom CA certificate (PEM)")
 	connectCmd.Flags().BoolVar(&connectInsecure, "insecure", false, "skip server certificate verification")
@@ -188,6 +206,54 @@ func CreateCli(handlers CliHandlers, ctx context.Context, cancel context.CancelF
 	infoCmd.Flags().BoolVar(&infoJson, "json", false, "print raw JSON")
 	infoCmd.Flags().StringVar(&infoLogLevel, "log-level", "info", "log verbosity (debug|info|warn|error)")
 
+	// put command
+	var putAddr, putToken, putTokenFile string
+	var putTls, putInsecure bool
+	var putCaCert, putName, putRemote string
+
+	putCmd := &cobra.Command{
+		Use:   "put <host:port> <local-file>",
+		Short: "send a file to a remote server (requires --receive-dir on the server)",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if handlers.PutFile == nil {
+				return domain.NewError(domain.ErrUnsupported, "put: not available in this build")
+			}
+			putAddr = args[0]
+			localPath := args[1]
+			token, tokenSource, err := resolveToken(putToken, putTokenFile)
+			if err != nil {
+				return err
+			}
+			if err := validateConnect(putAddr, token, putName, 5000, 15000, putTls, putCaCert, putInsecure); err != nil {
+				return err
+			}
+			printTokenSource(cmd, tokenSource)
+			opts := port.ConnectOptions{
+				Address:            putAddr,
+				Token:              token,
+				ClientName:         putName,
+				HandshakeTimeoutMs: handshakeTimeoutMs,
+				PingIntervalMs:     5000,
+				PingTimeoutMs:      15000,
+			}
+			if putTls {
+				opts.Tls = &port.TlsDialOptions{Insecure: putInsecure}
+				if putCaCert != "" {
+					opts.Tls.CaCertPath = putCaCert
+				}
+			}
+			return handlers.PutFile(opts, localPath, putRemote)
+		},
+	}
+	putCmd.Flags().StringVarP(&putToken, "token", "t", "", "auth token (env: GHOSTWIRE_TOKEN, fallback: token file)")
+	putCmd.Flags().StringVar(&putTokenFile, "token-file", "", "auth token file (default ghostwire.token)")
+	putCmd.Flags().StringVarP(&putName, "name", "n", "ghostwire-put", "client name shown to the server")
+	putCmd.Flags().StringVar(&putRemote, "remote-name", "", "file name to store on the server (default: local base name)")
+	putCmd.Flags().BoolVar(&putTls, "tls", false, "use TLS for the connection")
+	putCmd.Flags().StringVar(&putCaCert, "ca-cert", "", "custom CA certificate (PEM)")
+	putCmd.Flags().BoolVar(&putInsecure, "insecure", false, "skip server certificate verification")
+
 	// token command
 	var tokenFile string
 	var tokenForce bool
@@ -220,6 +286,7 @@ func CreateCli(handlers CliHandlers, ctx context.Context, cancel context.CancelF
 
 	var guiListen, guiToken, guiTokenFile, guiLogLevel string
 	var guiAllowRemote bool
+	var guiTlsCert, guiTlsKey string
 
 	guiCmd := &cobra.Command{
 		Use:   "gui",
@@ -249,16 +316,21 @@ func CreateCli(handlers CliHandlers, ctx context.Context, cancel context.CancelF
 				return domain.NewError(domain.ErrConfig,
 					"gui: a UI token is required when binding a non-loopback address (--token, GHOSTWIRE_TOKEN, or --token-file)")
 			}
-			return handlers.Gui(GuiOptions{Address: guiListen, Token: token, AllowRemote: guiAllowRemote})
+			if (guiTlsCert != "") != (guiTlsKey != "") {
+				return domain.NewError(domain.ErrConfig, "gui: --tls-cert and --tls-key must be used together")
+			}
+			return handlers.Gui(GuiOptions{Address: guiListen, Token: token, AllowRemote: guiAllowRemote, TlsCert: guiTlsCert, TlsKey: guiTlsKey})
 		},
 	}
 	guiCmd.Flags().StringVar(&guiListen, "listen", "127.0.0.1:5900", "web UI listen address (host:port)")
 	guiCmd.Flags().StringVarP(&guiToken, "token", "t", "", "UI access token (env: GHOSTWIRE_TOKEN, fallback: token file)")
 	guiCmd.Flags().StringVar(&guiTokenFile, "token-file", "", "UI access token file (default ghostwire.token)")
 	guiCmd.Flags().BoolVar(&guiAllowRemote, "allow-remote", false, "allow binding a non-loopback address (dangerous)")
+	guiCmd.Flags().StringVar(&guiTlsCert, "tls-cert", "", "TLS certificate path (PEM) for the web UI")
+	guiCmd.Flags().StringVar(&guiTlsKey, "tls-key", "", "TLS private key path (PEM) for the web UI")
 	guiCmd.Flags().StringVar(&guiLogLevel, "log-level", "info", "log verbosity (debug|info|warn|error)")
 
-	root.AddCommand(serveCmd, connectCmd, infoCmd, tokenCmd, guiCmd)
+	root.AddCommand(serveCmd, connectCmd, infoCmd, putCmd, tokenCmd, guiCmd)
 
 	return root
 }
