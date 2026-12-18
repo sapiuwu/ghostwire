@@ -4,6 +4,13 @@ Remote desktop CLI for Windows. It uses a custom protocol called **GWRD** over T
 with an ANSI half-block (`▀`) terminal renderer that lets you view and control a
 Windows screen from any terminal.
 
+## Screenshot
+
+The browser-based Web UI (`ghostwire gui`): connecting to a remote session, viewing
+and controlling the live screen, managing tokens, and sharing this machine's own screen.
+
+![Ghostwire Web UI](public/web-ui.png)
+
 ## Features
 
 - **Remote desktop via terminal** — view a Windows screen with a 24-bit color ANSI renderer
