@@ -1,115 +1,191 @@
 # Ghostwire
 
-Remote desktop CLI untuk Windows. Menggunakan protokol custom bernama **GWRD** over TCP, dengan renderer terminal ANSI half-block (`▀`) yang memungkinkan Anda melihat dan mengontrol layar Windows dari terminal mana pun.
+Remote desktop CLI for Windows. It uses a custom protocol called **GWRD** over TCP,
+with an ANSI half-block (`▀`) terminal renderer that lets you view and control a
+Windows screen from any terminal.
 
 ## Features
 
-- **Remote desktop via terminal** — Lihat layar Windows dalam terminal dengan renderer ANSI 24-bit color
-- **Full input injection** — Keyboard, mouse, scroll, text input (Unicode) melalui Windows SendInput API
-- **Custom protocol (GWRD)** — Binary protocol ringan, kompatibel dengan RDP tapi lebih sederhana
-- **TLS support** — Enkripsi koneksi via TLS (SChannel di Windows)
-- **Deflate compression** — Frame kompresi real-time dengan `compress/flate` level 1
-- **Backpressure handling** — Server pause/resume jika client tidak bisa mengikuti
-- **Keepalive & timeout** — Deteksi koneksi mati, reconnect otomatis
-- **Single binary** — Satu executable, zero runtime dependencies
+- **Remote desktop via terminal** — view a Windows screen with a 24-bit color ANSI renderer
+- **Full input injection** — keyboard, mouse, scroll, text (Unicode) via the Windows SendInput API
+- **Custom protocol (GWRD)** — lightweight binary protocol, conceptually similar to RDP
+- **TLS support** — encrypt connections via TLS (SChannel on Windows)
+- **Deflate compression** — real-time frame compression (`compress/flate` level 1)
+- **Backpressure handling** — server pauses/resumes when the client can't keep up
+- **Keepalive & timeout** — detect dead connections, automatic reconnect
+- **Optional Web UI** — `ghostwire gui` for a browser-based viewer (no cgo)
+- **Single binary** — one executable, zero runtime dependencies
+
+## Requirements
+
+- Go 1.22+ (to build)
+- Windows (GDI capture + SendInput — on non-Windows, only `connect`/`info` work)
+
+## Build
+
+```bash
+go build -o ghostwire.exe ./cmd/ghostwire
+# or cross-compile:
+GOOS=windows GOARCH=amd64 go build -o ghostwire.exe ./cmd/ghostwire
+```
 
 ## Quick Start
 
 ```bash
-# Build
-go build -o ghostwire.exe ./cmd/ghostwire
-
-# Generate auth token (disimpan di ./ghostwire.token, direktori kerja)
+# Create an auth token (saved to ./ghostwire.token)
 ./ghostwire.exe token generate
 
-# Terminal 1: Start server (share layar) — token dibaca dari file token
+# Terminal 1: share this machine's screen
 ./ghostwire.exe serve --address 0.0.0.0:5901
 
-# Terminal 2: Connect (lihat & kontrol) — file token juga dibaca di mesin ini
+# Terminal 2: connect & control
 ./ghostwire.exe connect 127.0.0.1:5901
 
-# Terminal 2: Query info saja (tanpa viewer)
+# Query info only (no viewer)
 ./ghostwire.exe info 127.0.0.1:5901
-
-# Token juga bisa di-override secara explicit (mis. dari device lain)
-./ghostwire.exe serve --token mysecret
-./ghostwire.exe connect 127.0.0.1:5901 --token mysecret
 ```
+
+## Connecting to Another Computer / Device
+
+The idea: the **server** shares its screen, and the **client** connects to it.
+The auth token **must match** on both sides.
+
+### 1. Prepare the token on the server machine
+
+```bash
+./ghostwire.exe token generate
+# stdout = the token itself. Copy this value to the other device.
+```
+
+### 2. Run the server (on the machine whose screen you want to share)
+
+```bash
+# bind to all interfaces so it can be reached from another device
+./ghostwire.exe serve --address 0.0.0.0:5901 --token <token>
+```
+
+### 3. Connect from the other device
+
+```bash
+# <server-IP> = IP of the server machine (see ipconfig on Windows)
+./ghostwire.exe connect <server-IP>:5901 --token <token>
+```
+
+Find the server IP with `ipconfig` (Windows) or `ip addr` (Linux/macOS).
+
+### Network scenarios
+
+**LAN (same local network)**
+
+```bash
+# server
+./ghostwire.exe serve --address 0.0.0.0:5901 --token secret
+
+# client (from another device)
+./ghostwire.exe connect 192.168.1.20:5901 --token secret
+```
+
+Allow the port in the firewall when the dialog appears (select the **Private**
+network), or do it manually:
+
+```powershell
+New-NetFirewallRule -DisplayName "ghostwire serve" -Direction Inbound `
+  -Protocol TCP -LocalPort 5901 -Action Allow -Profile Private
+```
+
+**Internet / remote — TLS or a tunnel is REQUIRED.**
+Never expose a plaintext connection to the internet. Use TLS:
+
+```bash
+# server
+./ghostwire.exe serve --address 0.0.0.0:5901 --token secret \
+  --tls-cert cert.pem --tls-key key.pem
+
+# client
+./ghostwire.exe connect <server-IP>:5901 --token secret --tls
+# self-signed certificate: add --insecure (or --ca-cert cert.pem)
+```
+
+Or, without opening a port to the public, use an SSH port-forward:
+
+```bash
+ssh -L 5901:127.0.0.1:5901 user@server
+# then from the local machine:
+./ghostwire.exe connect 127.0.0.1:5901 --token secret
+```
+
+**Via the Web UI (browser)**
+
+```bash
+# on the server machine (non-loopback requires --allow-remote + token)
+./ghostwire.exe gui --listen 0.0.0.0:5900 --allow-remote --token <ui-token>
+```
+
+Then from the other device open `http://<server-IP>:5900`.
+
+> **Security:** essentially anyone who can connect to the server can control that
+> machine. Always use a token, and for non-local access always use TLS / an SSH
+> tunnel and restrict the network to trusted hosts.
 
 ## Commands
 
 ### `ghostwire serve`
 
-Menyajikan layar mesin ini ke client yang terhubung.
+Serves this machine's screen to connected clients.
 
-```bash
-ghostwire serve [flags]
-```
-
-| Flag | Default | Deskripsi |
+| Flag | Default | Description |
 |---|---|---|
 | `-a, --address` | `0.0.0.0:5901` | Listen address (host:port) |
-| `-t, --token` | _(required)_ | Auth token (env: `GHOSTWIRE_TOKEN`; fallback: file token) |
-| `--token-file` | `ghostwire.token` | Path file token (direktori kerja) |
+| `-t, --token` | _(required)_ | Auth token (env: `GHOSTWIRE_TOKEN`; fallback: token file) |
+| `--token-file` | `ghostwire.token` | Path to token file (working directory) |
 | `--fps` | `10` | Capture frame rate (1-60) |
-| `--max-width` | `1600` | Max frame width dalam pixels (0 = native) |
-| `--compress` | `deflate` | Frame compression (`deflate` atau `none`) |
+| `--max-width` | `1600` | Max frame width in pixels (0 = native) |
+| `--compress` | `deflate` | Frame compression (`deflate` or `none`) |
 | `--tls-cert` | - | TLS certificate path (PEM) |
 | `--tls-key` | - | TLS private key path (PEM) |
 | `--ping-interval` | `5000` | Keepalive ping interval (ms) |
 | `--ping-timeout` | `15000` | Keepalive timeout (ms) |
 | `--log-level` | `info` | Log verbosity (`debug`, `info`, `warn`, `error`) |
 
-**Contoh:**
 ```bash
 ghostwire serve --token secret123 --fps 15 --max-width 1280
 ghostwire serve --token secret123 --tls-cert cert.pem --tls-key key.pem
 GHOSTWIRE_TOKEN=secret123 ghostwire serve
-ghostwire serve                      # token diambil dari file token
+ghostwire serve                      # token taken from the token file
 ```
 
 ### `ghostwire connect <host:port>`
 
-Terhubung ke server ghostwire, menampilkan layar di terminal, dan mengontrol remote machine.
+Connects to a server, displays the screen in the terminal, and controls the remote machine.
 
-```bash
-ghostwire connect <host:port> [flags]
-```
-
-| Flag | Default | Deskripsi |
+| Flag | Default | Description |
 |---|---|---|
-| `-t, --token` | _(required)_ | Auth token (env: `GHOSTWIRE_TOKEN`; fallback: file token) |
-| `--token-file` | `ghostwire.token` | Path file token (direktori kerja) |
-| `-n, --name` | `ghostwire-cli` | Client name yang ditampilkan ke server |
-| `--tls` | `false` | Gunakan TLS untuk koneksi |
+| `-t, --token` | _(required)_ | Auth token (env: `GHOSTWIRE_TOKEN`; fallback: token file) |
+| `--token-file` | `ghostwire.token` | Path to token file (working directory) |
+| `-n, --name` | `ghostwire-cli` | Client name shown to the server |
+| `--tls` | `false` | Use TLS for the connection |
 | `--ca-cert` | - | Custom CA certificate (PEM) |
 | `--insecure` | `false` | Skip server certificate verification |
 | `--ping-interval` | `5000` | Keepalive ping interval (ms) |
 | `--ping-timeout` | `15000` | Keepalive timeout (ms) |
 | `--log-level` | `info` | Log verbosity |
 
-**Keyboard shortcuts (viewer):**
-- `Ctrl+Q` — Keluar dari session
-- Semua input lainnya diteruskan ke remote machine
+**Keyboard shortcut (viewer):** `Ctrl+Q` exits the session. All other input is forwarded to the remote.
 
 ### `ghostwire info <host:port>`
 
-Query session info dari server tanpa membuka viewer.
+Queries session info from the server without opening a viewer.
 
-```bash
-ghostwire info <host:port> [flags]
-```
-
-| Flag | Default | Deskripsi |
+| Flag | Default | Description |
 |---|---|---|
-| `-t, --token` | _(required)_ | Auth token (env: `GHOSTWIRE_TOKEN`; fallback: file token) |
-| `--token-file` | `ghostwire.token` | Path file token (direktori kerja) |
-| `--tls` | `false` | Gunakan TLS |
+| `-t, --token` | _(required)_ | Auth token (env: `GHOSTWIRE_TOKEN`; fallback: token file) |
+| `--token-file` | `ghostwire.token` | Path to token file (working directory) |
+| `--tls` | `false` | Use TLS |
 | `--ca-cert` | - | Custom CA certificate (PEM) |
 | `--insecure` | `false` | Skip certificate verification |
 | `--json` | `false` | Print raw JSON output |
 
-**Output:**
+Output:
 ```
 address: 127.0.0.1:5901
 screen:  1920x1080
@@ -119,238 +195,136 @@ server:  0.1.0
 
 ### `ghostwire gui`
 
-Membuka **UI berbasis browser** (tanpa cgo / tanpa dependency GUI native) untuk
-melihat & mengontrol layar remote, me-share layar ini, dan mengelola token —
-semuanya lewat satu halaman web yang disajikan lokal.
+Opens a **browser-based UI** (no cgo / no native GUI dependency) to view and
+control a remote screen, share this screen, and manage tokens.
 
-```bash
-ghostwire gui [flags]
-```
-
-| Flag | Default | Deskripsi |
+| Flag | Default | Description |
 |---|---|---|
-| `--listen` | `127.0.0.1:5900` | Alamat listen web UI (host:port) |
-| `-t, --token` | _(kosong)_ | Token akses UI (env: `GHOSTWIRE_TOKEN`; fallback: file token) |
-| `--token-file` | `ghostwire.token` | Path file token UI (direktori kerja) |
-| `--allow-remote` | `false` | Izinkan bind alamat non-loopback (berisiko) |
+| `--listen` | `127.0.0.1:5900` | Web UI listen address (host:port) |
+| `-t, --token` | _(empty)_ | UI access token (env: `GHOSTWIRE_TOKEN`; fallback: token file) |
+| `--token-file` | `ghostwire.token` | Path to UI token file (working directory) |
+| `--allow-remote` | `false` | Allow binding a non-loopback address (risky) |
 | `--log-level` | `info` | Log verbosity |
 
-**Alur singkat:**
-
 ```bash
-ghostwire gui --listen 127.0.0.1:5900
-# lalu buka http://127.0.0.1:5900 di browser
-```
-
-#### Autentikasi UI
-
-GUI memegang kendali input dan token, jadi ada lapisan akses:
-
-- **Loopback (`127.0.0.1`/`localhost`)** — tanpa token pun jalan (hanya bisa diakses
-  dari mesin itu sendiri).
-- **Non-loopback** — **wajib** `--allow-remote` **dan** `--token`/`GHOSTWIRE_TOKEN`/
-  `--token-file`. Tanpa keduanya, `gui` menolak start.
-- Saat token di-set, browser menampilkan layar **Unlock**; masukkan token (atau buka
-  URL bertoken yang dicetak saat start: `http://host:port/?token=...`). Server membuat
-  cookie sesi (`HttpOnly`, `SameSite=Strict`, 24 jam). Semua endpoint `/api/*` di
-  belakang autentikasi.
-- **Anti-CSRF / cross-site hijack** — endpoint memvalidasi header `Host` (harus
-  localhost/IP), dan WebSocket menolak `Origin` yang berbeda dari host (403/400).
-- **Token tidak lewat URL/query** — config koneksi (termasuk token remote) dikirim
-  sebagai **pesan WebSocket pertama** (`{"type":"config","config":{...}}`), bukan di
-  query string, agar tidak tercatat di log proxy/history.
-
-```bash
-# aman untuk SATU koneksi lokal saja
+# local only (loopback, works even without a token)
 ghostwire gui
+# open http://127.0.0.1:5900
 
-# akses LAN dengan token (wajib)
-ghostwire gui --listen 0.0.0.0:5900 --allow-remote --token $(printf '%s' "$MYTOKEN")
-# atau pakai token file: ghostwire gui --listen 0.0.0.0:5900 --allow-remote
-```
-
-#### Cara mengakses GUI
-
-Default `--listen 127.0.0.1:5900` hanya bisa diakses **dari mesin itu sendiri**
-(loopback). Pilih skenario sesuai kebutuhan:
-
-**1. Dari mesin yang sama (lokal, aman):**
-
-```bash
-ghostwire gui
-# buka http://127.0.0.1:5900
-```
-
-**2. Dari perangkat lain di jaringan (LAN):**
-
-```bash
-# bind ke semua interface + token (keduanya wajib untuk non-loopback)
+# access from another device on the LAN (non-loopback requires --allow-remote + token)
 ghostwire gui --listen 0.0.0.0:5900 --allow-remote --token <ui-token>
 ```
 
-Lalu dari perangkat lain buka `http://<IP-mesin-server>:5900`, mis.
-`http://192.168.1.20:5900`. Cari IP dengan `ipconfig` (Windows) atau `ip addr`.
+Use `--listen 0.0.0.0:0` for a random port; the actual address is printed to stderr.
 
-- Windows akan menampilkan dialog **Firewall** saat pertama listen; izinkan
-  akses untuk jaringan **Private** saja. Atau buka port secara manual:
+**UI security notes:**
 
-  ```powershell
-  New-NetFirewallRule -DisplayName "ghostwire gui" -Direction Inbound `
-    -Protocol TCP -LocalPort 5900 -Action Allow -Profile Private
-  ```
+- Loopback (`127.0.0.1`) works even without a token; a **non-loopback** bind
+  **requires** `--allow-remote` **and** a token.
+- When a token is set, the browser shows an Unlock page; the server creates a
+  session cookie (`HttpOnly`, `SameSite=Strict`, 24 hours). All `/api/*` endpoints
+  are behind auth.
+- Connection config (including the remote token) is sent as the **first WebSocket
+  message**, not a query string, so it is not recorded in proxy/history logs.
+- The UI has no built-in TLS — for internet access, put it behind a reverse proxy
+  (Nginx/Caddy) or use an SSH tunnel.
 
-**3. Hanya untuk satu interface / IP tertentu:**
-
-```bash
-ghostwire gui --listen 192.168.1.20:5900 --allow-remote --token <ui-token>
-```
-
-Gunakan `ghostwire gui --listen 0.0.0.0:0` untuk memilih port acak; alamat
-aktual dicetak ke stderr saat start (`gui: serving at http://...`).
-
-**4. Remote / internet — WAJIB lewat TLS.** UI ini tidak punya TLS bawaan, jadi
-jangan ekspos HTTP polos ke internet. Tempatkan di belakang reverse proxy
-(Nginx/Caddy) yang menangani TLS, atau gunakan tunnel/SSH port-forward:
-
-```bash
-# tunnel aman tanpa membuka port ke publik
-ssh -L 5900:127.0.0.1:5900 user@server
-# lalu buka http://127.0.0.1:5900 di mesin lokal
-```
-
-> **Keamanan:** halaman GUI dapat mengontrol input mesin remote dan memegang
-> token. Siapa pun yang bisa membuka UI ini pada dasarnya bisa mengendalikan
-> server. Untuk akses non-lokal, selalu gunakan TLS + autentikasi (reverse proxy
-> basic-auth / SSH tunnel) dan batasi `--listen` ke IP/jaringan tepercaya.
-
-Di halaman web Anda bisa:
-
-- **Connect** — isi `address`, `token` (atau kosongkan untuk memakai token file),
-  opsi TLS/insecure, lalu tekan **Connect**; layar remote dirender di `<canvas>`
-  dan input keyboard/mouse diteruskan ke mesin remote.
-- **Info** — query `screen`/`fps`/`server version` tanpa membuka viewer.
-- **Token** — `Generate` / `Load` / `Save` / `Copy` token (memakai helper token
-  yang sama dengan CLI).
-- **Share this screen** — mulai/stop server GDI dari UI (fps, max-width,
-  compression) plus statistik real-time.
-
-**Cara kerja (singkat):** UI adalah adapter baru `internal/adapter/webui`. Perintah
-`gui` menjalankan server HTTP lokal; endpoint `/api/connect/stream` melakukan
-WebSocket handshake lalu memakai `ClientService` yang sama dengan CLI. Frame
-dikirim sebagai pesan JSON kecil (metadata) diikuti satu frame biner RGBA8;
-input dari browser dikirim sebagai pesan JSON dan diubah menjadi `InputEvent`
-yang sama dengan terminal viewer. Mode share layar memakai `ServerService` +
-GDI capturer yang sama.
-
-> Catatan: `gui` tidak memerlukan cgo, sehingga bisa di-build dengan
-> `CGO_ENABLED=0` di semua platform (capture/inject tetap hanya berfungsi penuh
-> di Windows).
+On the web page you can: **Connect** (viewer in a `<canvas>`), **Info**, **Token**
+(Generate/Load/Save/Copy), and **Share this screen** (start/stop the GDI server).
 
 ### `ghostwire token generate`
 
-Membuat token auth baru (32 byte acak dari `crypto/rand`, encoding base64url) dan
-menyimpannya ke file token. `serve`, `connect`, dan `info` membaca file ini secara
-otomatis bila `--token` / `GHOSTWIRE_TOKEN` tidak di-set.
+Creates a new auth token (32 random bytes from `crypto/rand`, base64url) and saves
+it to the token file.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--path` | `ghostwire.token` | Path to token file (working directory) |
+| `--force` | `false` | Overwrite an existing token file |
 
 ```bash
-ghostwire token generate [flags]
-```
-
-| Flag | Default | Deskripsi |
-|---|---|---|
-| `--path` | `ghostwire.token` | Path file token (direktori kerja) |
-| `--force` | `false` | Timpa file token yang sudah ada |
-
-**Output:**
-```
-# stdout (token-nya sendiri, aman di-pipe)
+# stdout (the token itself, safe to pipe)
 xQ7pLmV2aB9cD4fG1hJ8kN3sT6uW0yZ5rC2eI4oP7aS
-
-# stderr (info lokasi file)
+# stderr (file location info)
 token: saved to ghostwire.token
 ```
 
-**Urutan sumber token** (berlaku untuk `serve` / `connect` / `info`):
+## Token
 
-1. Flag `--token`
-2. Env `GHOSTWIRE_TOKEN`
-3. File token (`--token-file`, default `ghostwire.token` di direktori kerja)
+`serve`, `connect`, `info`, and `gui` resolve the token in this order:
 
-Untuk **device lain**: salin token hasil `generate` (stdout) lalu gunakan lewat
-`--token` atau `GHOSTWIRE_TOKEN` pada perangkat tersebut.
+1. `--token` flag
+2. `GHOSTWIRE_TOKEN` env var
+3. Token file (`--token-file`, default `ghostwire.token` in the working directory)
+
+For another device: copy the token from `generate` and use it via `--token` or
+`GHOSTWIRE_TOKEN` on that device.
+
+## Environment Variables
+
+| Variable | Description |
+|---|---|
+| `GHOSTWIRE_TOKEN` | Default auth token (fallback for `--token`) |
+
+## Exit Codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Success |
+| 1 | General error |
+| 2 | Config error (invalid flags) |
+| 3 | Auth error (unauthorized) |
+| 4 | Timeout error |
+| 5 | Busy (another viewer connected) |
 
 ## Architecture
 
-Ghostwire menggunakan **hexagonal architecture** (ports & adapters). Dependency flow:
+Ghostwire uses a **hexagonal architecture** (ports & adapters):
 
 ```
-domain ← ports ← services ← adapters ← main.go
+domain ← ports ← services ← adapters ← main.go (composition root)
 ```
 
-### Directory Structure
+- **Domain** — pure business logic, zero dependencies
+- **Ports** — interfaces that define the contracts
+- **Services** — business logic using the ports
+- **Adapters** — port implementations (terminal, TCP, GDI, SendInput, web UI)
+- **main.go** — composition root
+
+Primary adapters (CLI, terminal) must not be imported by core/services.
+
+<details>
+<summary>Directory structure</summary>
 
 ```
 cmd/ghostwire/main.go                  # Composition root
 internal/
   domain/
     errors.go                          # GhostwireError + ErrorCode
-    protocol/
-      constants.go                     # GWRD protocol constants
-      codec.go                         # MessageEncoder/Decoder (fragment-safe)
-      messages.go                      # JSON control messages
-      frame.go                         # FrameMeta 32-byte encode/decode
+    protocol/                          # GWRD constants, codec, messages, frame
     input/events.go                    # Key/Modifier/MouseButton + 20-byte codec
     screen/frame.go                    # ScreenFrame, scaling, pixel comparison
-  port/
-    server.go                          # ServerPort interface
-    viewer.go                          # ViewerPort, SessionPort interfaces
-    transport.go                       # Conn, Listener, TransportPort
-    capture.go                         # ScreenCapturerPort
-    inject.go                          # InputInjectorPort
-    compress.go                        # CompressorPort
-    logger.go                          # Logger interface
+  port/                                # server, viewer, transport, capture, inject, compress, logger
   service/
     server.go                          # ServerService (handshake, capture loop, keepalive)
     client.go                          # ClientService (connect, inbox pump, session)
   util/asyncqueue.go                   # AsyncQueue (generic, channel-based)
   adapter/
-    cli/cli.go                         # Cobra CLI (serve/connect/info/token/gui)
-    cli/token.go                       # generate/baca file token (sumber auth)
-    webui/
-      server.go                        # web UI: HTTP + WebSocket bridge (frame/input)
-      ws.go                            # minimal WebSocket server (stdlib)
-      servecontrol.go                  # start/stop ServerService dari web UI
-      static/index.html                # halaman UI (form, viewer, token, share)
-    terminal/
-      input_parser.go                  # Terminal input parser (CSI, SS3, SGR mouse, etc.)
-      ansi_renderer.go                 # Diff-based ANSI renderer
-      viewer.go                        # Terminal viewer driver (raw mode, resize)
+    cli/                               # Cobra CLI (serve/connect/info/token/gui)
+    webui/                             # Web UI: HTTP + WebSocket bridge
+    terminal/                          # Input parser, ANSI renderer, viewer driver
     transport/tcp.go                   # TCP + TLS transport
-    capture/
-      gdi.go                           # GDI capturer (Windows, syscall)
-      gdi_other.go                     # Non-Windows stub
-    inject/
-      sendinput_windows.go             # SendInput (Windows, syscall)
-      sendinput_other.go               # Non-Windows stub
-    compress/
-      deflate.go                       # compress/flate wrapper
-      null.go                          # No-op compressor
+    capture/                           # GDI capturer (Windows) + non-Windows stub
+    inject/                            # SendInput (Windows) + non-Windows stub
+    compress/                          # deflate + null compressor
     logging/console.go                 # stderr logger
 ```
 
-### Hexagonal Architecture Rules
-
-- **Domain** — Pure business logic, zero dependencies
-- **Ports** — Interfaces that define contracts
-- **Services** — Business logic using ports
-- **Adapters** — Implementations of ports (terminal, TCP, GDI, SendInput)
-- **main.go** — Composition root, wires everything together
-
-Primary adapters (CLI, terminal) must NOT be imported by core/services.
+</details>
 
 ## Protocol (GWRD)
 
-Ghostwire uses a custom binary protocol called GWRD over TCP.
+Custom binary protocol over TCP.
 
 ### Message Format
 
@@ -398,8 +372,6 @@ Offset  Size  Field
 26      6     Reserved
 ```
 
-Pixel format is **BGRA** (Blue, Green, Red, Alpha — 4 bytes per pixel).
-
 ### Input Event Format
 
 Input event = **20 bytes** (little-endian):
@@ -421,19 +393,13 @@ Offset  Size  Field
 
 ```
 Client                          Server
-  |                               |
   |--- Hello {token} ----------->|
   |                               | verify token (SHA-256 + timingSafeEqual)
   |<-- Welcome {screen,fps} -----|
-  |                               |
   |<-- Frame {meta + pixels} ----|  (repeating)
   |--- Input {event} ----------->|  (repeating)
-  |                               |
-  |<-- Ping {t} -----------------|  (every 5s)
-  |--- Pong {t} ---------------->|  (every 5s)
-  |                               |
-  |--- Bye {reason} ------------>|  (on Ctrl+Q)
-  |<-- Bye {reason} -------------|  (on shutdown)
+  |<-- Ping / Pong ------------->|  (every 5s)
+  |--- Bye {reason} ------------>|  (on Ctrl+Q / shutdown)
 ```
 
 ### Limits
@@ -446,85 +412,20 @@ Client                          Server
 | Default ping interval | 5 seconds |
 | Default ping timeout | 15 seconds |
 
-## Build
+## Security
 
-### Requirements
+- Token is hashed with SHA-256 and compared using `crypto/subtle.ConstantTimeCompare` (timing-safe)
+- Token is generated from `crypto/rand` (32 bytes), not a guessable PRNG
+- Token file is written with `0600` permissions
+- TLS is optional; self-signed certificates supported via `--insecure`
+- Token is never logged
 
-- Go 1.22+
-- Windows (for GDI capture + SendInput — non-Windows returns `unsupported`)
-
-### Build
-
-```bash
-go build -o ghostwire.exe ./cmd/ghostwire
-```
-
-### Cross-compile for Windows
-
-```bash
-GOOS=windows GOARCH=amd64 go build -o ghostwire.exe ./cmd/ghostwire
-```
-
-### Test
+## Testing
 
 ```bash
 go vet ./...
 go test ./...
 ```
-
-### Run (development)
-
-```bash
-go run ./cmd/ghostwire serve --token test
-go run ./cmd/ghostwire connect 127.0.0.1:5901 --token test
-```
-
-## Environment Variables
-
-| Variable | Description |
-|---|---|
-| `GHOSTWIRE_TOKEN` | Default auth token (fallback untuk `--token`) |
-
-Selain env var, file token default `ghostwire.token` (direktori tempat aplikasi
-dijalankan) juga dibaca sebagai fallback terakhir oleh `serve` / `connect` / `info`.
-Lokasi bisa diganti dengan flag `--token-file` atau saat generate dengan `--path`.
-
-## Exit Codes
-
-| Code | Meaning |
-|---|---|
-| 0 | Success |
-| 1 | General error |
-| 2 | Config error (invalid flags) |
-| 3 | Auth error (unauthorized) |
-| 4 | Timeout error |
-| 5 | Busy (another viewer connected) |
-
-## Dependencies
-
-| Package | Purpose |
-|---|---|
-| `github.com/spf13/cobra` | CLI framework |
-| `golang.org/x/term` | Terminal raw mode, TTY detection |
-| `golang.org/x/sys` | Windows system calls |
-
-Stdlib only (no external deps):
-- `compress/flate` — Deflate compression
-- `crypto/sha256` — Token hashing
-- `crypto/subtle` — Timing-safe comparison
-- `crypto/tls` — TLS support
-- `encoding/binary` — Binary protocol encoding
-- `encoding/json` — Control message serialization
-- `syscall` + `unsafe` — Windows FFI (GDI, SendInput)
-
-## Security
-
-- Token di-hash dengan SHA-256 sebelum dibandingkan
-- Perbandingan token menggunakan `crypto/subtle.ConstantTimeCompare` (timing-safe)
-- Token dibuat dari `crypto/rand` (32 byte), bukan PRNG yang bisa ditebak
-- File token ditulis dengan permission `0600` (induk `--path` dibuat `0700` bila bersarang)
-- TLS opsional, bisa self-signed dengan `--insecure`
-- Token tidak pernah di-log
 
 ## Platform Support
 
@@ -533,6 +434,14 @@ Stdlib only (no external deps):
 | Windows (amd64) | Full support (GDI capture + SendInput) |
 | Linux | Partial (connect/info work, capture/inject unsupported) |
 | macOS | Partial (connect/info work, capture/inject unsupported) |
+
+## Dependencies
+
+| Package | Purpose |
+|---|---|
+| `github.com/spf13/cobra` | CLI framework |
+| `golang.org/x/term` | Terminal raw mode, TTY detection |
+| `golang.org/x/sys` | Windows system calls |
 
 ## License
 
